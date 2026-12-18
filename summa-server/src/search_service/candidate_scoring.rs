@@ -347,26 +347,6 @@ pub(super) fn retained_raw_score_bytes(
     Ok(bytes)
 }
 
-pub(super) fn convert_filters(
-    fusion: &proto::FusionQuery,
-    schema: &summa_core::Schema,
-    global_stats: Option<&summa_core::query::LazyGlobalStats>,
-    root: Option<&std::path::Path>,
-    shape: &super::QueryShapeLimits,
-) -> Result<Vec<Arc<dyn summa_core::query::Query>>, Status> {
-    fusion
-        .filters
-        .iter()
-        .map(|filter| {
-            crate::converters::convert_query(filter, schema, global_stats, root, shape)
-                .map(Arc::from)
-                .map_err(|error| {
-                    Status::invalid_argument(format!("Invalid fusion filter: {error}"))
-                })
-        })
-        .collect()
-}
-
 pub(super) fn with_filters(
     query: Arc<dyn summa_core::query::Query>,
     filters: &[Arc<dyn summa_core::query::Query>],

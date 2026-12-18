@@ -104,7 +104,6 @@ An exact quotient/remainder progression removes per-value signed 128-bit
 multiplication and division from the BlockwiseLinear batch decoder. It improved
 compressed scans substantially, but repeatable regressions in ordinary bitpacked
 range filters disqualified it. Production retains the existing interpolation.
-The experimental patches and measurements are preserved in the
 
 For `delta = abs(last - first)` and `d = count - 1`, the prototype computes
 `q = delta / d` and `r = delta % d` once. Each prediction advances by `q` plus a

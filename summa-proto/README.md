@@ -19,6 +19,15 @@ The protocol exposes:
 - `GetTextStats` and search statistics overrides for consistent cross-shard BM25;
 - repeated `FieldEntry`/`FieldValueList` messages for multi-value fields.
 
+When a broker merges pages it resolves an omitted or zero limit to 10 before
+adding the offset. Single-backend passthrough uses the configured server
+default. Top-level fusion requires `time_budget_ms=0` for complete nomination.
+
+[Ordinal windows](ordinal_window.rs) share validation and ordinal selection
+between server and broker. For global fusion and formulas using global RRF,
+the broker selects stored values after ranking. See [broker transfer
+limits](../docs/broker.md) for the cost of retaining the original fields.
+
 ## Compatibility rules
 
 - Never renumber or reuse a published field number.
@@ -66,6 +75,6 @@ and broker. See [row deletion](../docs/row-deletion.md) for staged replacements,
 broker routing, cancellation, and publication semantics.
 
 The `summa-proto` build dependency packages the canonical schemas and shared
-mutation validation for registry consumers. Server and broker build scripts
+mutation and ordinal-window helpers for registry consumers. Server and broker build scripts
 materialize those sources in their private Cargo output directories before
 generating bindings; no copy of the protocol is maintained in either adapter.

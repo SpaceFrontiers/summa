@@ -130,9 +130,22 @@ impl SearchService for SearchServiceImpl {
             .text_stats
             .as_ref()
             .map(|stats| Arc::new(text_stats_from_proto(stats, searcher.schema())));
-        let rarity = match shared_text_stats.as_deref() {
-            Some(stats) => TermRarity::Shared(stats),
-            None => TermRarity::Index(searcher.global_stats()),
+        let convert = |query: &Query| {
+            let schema = searcher.schema();
+            let local = Some(searcher.global_stats().as_ref());
+            let root = Some(index.directory().root());
+            let shape = &self.limits.shape;
+            match shared_text_stats.as_deref() {
+                Some(stats) => convert_query_with_rarity(query, schema, local, TermRarity::Shared(stats), root, shape),
+                None => crate::converters::convert_query(query, schema, local, root, shape),
+            }
+        };
+        let convert_filters = |fusion: &FusionQuery| {
+            fusion.filters.iter().map(|filter| {
+                convert(filter).map(Arc::from).map_err(|error| {
+                    Status::invalid_argument(format!("Invalid fusion filter: {error}"))
+                })
+            }).collect::<Result<Vec<Arc<dyn summa_core::query::Query>>, _>>()
         };
 
         // Rank enough results to cover the requested page, then apply the
@@ -172,7 +185,7 @@ impl SearchService for SearchServiceImpl {
             if req.l1.is_some() || req.score_export.is_some() {
                 let Some(crate::proto::query::Query::Fusion(fusion)) = &query.query else { unreachable!("validated fusion scoring request") };
                 let queries: Vec<Arc<dyn summa_core::query::Query>> = fusion.queries.iter().map(|branch| {
-                    convert_query_with_rarity(branch.query.as_ref().expect("validated branch"), searcher.schema(), Some(searcher.global_stats()), rarity, Some(index.directory().root()), &self.limits.shape)
+                    convert(branch.query.as_ref().expect("validated branch"))
                         .map(Arc::from).map_err(|e| Status::invalid_argument(format!("Invalid scoring branch: {e}")))
                 }).collect::<Result<_, _>>()?;
                 let plan = candidate_scoring::scoring_plan(fusion, &queries, &req, searcher.schema(), budget.model.clone())?;
@@ -180,7 +193,7 @@ impl SearchService for SearchServiceImpl {
                     Some(stats) => stats,
                     None => searcher.candidate_text_stats(&plan).await.map_err(crate::error::summa_error_to_status)?,
                 };
-                let filters = candidate_scoring::convert_filters(fusion, searcher.schema(), Some(searcher.global_stats()), Some(index.directory().root()), &self.limits.shape)?;
+                let filters = convert_filters(fusion)?;
                 let nominations: Vec<_> = fusion.queries.iter().zip(&queries).filter(|(branch, _)| !branch.score_only)
                     .map(|(_, query)| candidate_scoring::with_filters(query.clone(), &filters)).collect();
                 let depth = if fusion.candidate_depth == 0 { candidate_limit } else { fusion.candidate_depth as usize };
@@ -215,131 +228,79 @@ impl SearchService for SearchServiceImpl {
                 search_permit.describe(&query_desc);
                 (results, seen, rerank_setup.map(|config| (config, limit)))
             } else if let Some(crate::proto::query::Query::Fusion(fusion)) = &query.query {
-                // Fusion: run each sub-query independently and fuse the ranked
-                // lists (union). Handled here rather than in convert_query
-                // because fusion is a searcher-level operation.
-                let filters = candidate_scoring::convert_filters(fusion, searcher.schema(), Some(searcher.global_stats()), Some(index.directory().root()), &self.limits.shape)?;
-                let mut sub_queries = Vec::with_capacity(fusion.queries.len());
+                let filters = convert_filters(fusion)?;
+                let mut queries = Vec::with_capacity(fusion.queries.len());
                 for weighted in &fusion.queries {
-                    let sub = weighted
-                        .query
-                        .as_ref()
+                    let sub = weighted.query.as_ref()
                         .ok_or_else(|| Status::invalid_argument("Fusion sub-query is missing"))?;
-                    let core = convert_query_with_rarity(
-                        sub,
-                        searcher.schema(),
-                        Some(searcher.global_stats()),
-                        rarity,
-                        Some(index.directory().root()),
-                        &self.limits.shape,
-                    )
-                    .map_err(|e| {
-                        Status::invalid_argument(format!("Invalid fusion sub-query: {}", e))
+                    let core = convert(sub).map_err(|e| {
+                        Status::invalid_argument(format!("Invalid fusion sub-query: {e}"))
                     })?;
-                    let weight = if weighted.weight > 0.0 {
-                        weighted.weight
-                    } else {
-                        1.0
-                    };
-                    sub_queries.push((candidate_scoring::with_filters(Arc::from(core), &filters), weight));
+                    queries.push(candidate_scoring::with_filters(Arc::from(core), &filters));
                 }
-                if fusion.method == crate::proto::FusionMethod::FusionCandidates as i32 {
-                    let depth = if fusion.candidate_depth == 0 { candidate_limit } else { fusion.candidate_depth as usize };
-                    let queries: Vec<_> = sub_queries.iter().map(|(query, _)| query.clone()).collect();
-                    let stats = shared_text_stats.clone();
-                    let lists = searcher.search_candidate_lists(&queries, depth, stats).await.map_err(crate::error::summa_error_to_status)?;
-                    if !req.tracing { fusion_candidates = candidate_scoring::export_nomination_lists(&lists, &mut response_budget)?; }
-                    let seen = lists.iter().fold(0u32, |sum, (_, seen)| sum.saturating_add(*seen));
-                    let candidates = searcher.merge_candidate_lists(lists.iter().map(|(list, _)| list.as_slice())).map_err(crate::error::summa_error_to_status)?;
-                    if req.include_rrf_scores || req.tracing { nomination_lists = lists; }
+
+                // Candidate export and ordinary fusion share the same nominations.
+                // Diagnostics retain these lists without changing the scoring context.
+                let depth = if fusion.candidate_depth == 0 {
+                    candidate_limit
+                } else {
+                    fusion.candidate_depth as usize
+                };
+                let method = fusion.method();
+                query_desc = format!("fusion of {} sub-queries (method={method:?}, fetch={depth})", queries.len());
+                search_permit.describe(&query_desc);
+                log::info!("search: index={}, limit={}, candidates={}, query={}", req.index_name, req.limit, depth, query_desc);
+                let lists = searcher
+                    .search_candidate_lists(&queries, depth, shared_text_stats.clone())
+                    .await
+                    .map_err(crate::error::summa_error_to_status)?;
+                let seen = lists.iter().fold(0u32, |sum, (_, seen)| sum.saturating_add(*seen));
+                let results = if method == FusionMethod::FusionCandidates {
+                    if !req.tracing {
+                        fusion_candidates = candidate_scoring::export_nomination_lists(&lists, &mut response_budget)?;
+                    }
+                    let candidates = searcher
+                        .merge_candidate_lists(lists.iter().map(|(list, _)| list.as_slice()))
+                        .map_err(crate::error::summa_error_to_status)?;
                     if candidates.len() > limit {
                         return Err(Status::invalid_argument(format!("candidate export needs limit >= complete union ({} documents)", candidates.len())));
                     }
                     ranking_method = "fusion_candidates_v1".into();
-                    query_desc = format!("candidate export of {} branches, depth {}", sub_queries.len(), depth);
-                    search_permit.describe(&query_desc);
-                    (candidates, seen, None)
+                    candidates
                 } else {
-                let method = match fusion.method() {
-                    crate::proto::FusionMethod::FusionRrf => {
-                        summa_core::query::FusionMethod::Rrf {
+                    let method = match method {
+                        FusionMethod::FusionRrf => summa_core::query::FusionMethod::Rrf {
                             k: if fusion.rrf_k > 0.0 {
                                 fusion.rrf_k
                             } else {
                                 summa_core::query::DEFAULT_RRF_K
                             },
+                        },
+                        FusionMethod::FusionNormalizedWeightedSum => {
+                            summa_core::query::FusionMethod::NormalizedWeightedSum
                         }
-                    }
-                    crate::proto::FusionMethod::FusionCandidates => unreachable!("candidate export handled separately"),
-                    crate::proto::FusionMethod::FusionNormalizedWeightedSum => {
-                        summa_core::query::FusionMethod::NormalizedWeightedSum
-                    }
+                        FusionMethod::FusionCandidates => unreachable!("candidate export handled separately"),
+                    };
+                    let fused_limit = if rerank_setup.is_some() { candidate_limit } else { limit };
+                    let combiner = match fusion.combiner {
+                        0 => summa_core::query::MultiValueCombiner::Max,
+                        c => crate::converters::convert_fusion_combiner(c),
+                    };
+                    let ranked: Vec<_> = lists.iter().zip(&fusion.queries)
+                        .map(|((list, _), branch)| {
+                            let weight = if branch.weight > 0.0 { branch.weight } else { 1.0 };
+                            (list.as_slice(), weight)
+                        })
+                        .collect();
+                    searcher.fuse_candidate_lists(&ranked, method, combiner, fused_limit)
+                        .map_err(crate::error::summa_error_to_status)?
                 };
-
-                // With a reranker, the fused list is the L1 candidate pool.
-                let fused_limit = if rerank_setup.is_some() {
-                    candidate_limit
-                } else {
-                    limit
-                };
-
-                // Chunk combiner for fused per-ordinal scores. Unset (0) maps
-                // to Max — LogSumExp is unsuitable at RRF score magnitudes.
-                let combiner = match fusion.combiner {
-                    0 => summa_core::query::MultiValueCombiner::Max,
-                    c => crate::converters::convert_fusion_combiner(c),
-                };
-
-                query_desc = format!(
-                    "fusion of {} sub-queries (method={:?}, fetch={})",
-                    sub_queries.len(),
-                    method,
-                    candidate_limit
-                );
-                search_permit.describe(&query_desc);
-                log::info!(
-                    "search: index={}, limit={}, candidates={}, query={}",
-                    req.index_name,
-                    req.limit,
-                    candidate_limit,
-                    query_desc
-                );
-
-                let query_refs: Vec<(&dyn summa_core::query::Query, f32)> = sub_queries
-                    .iter()
-                    .map(|(query, weight)| (query.as_ref(), *weight))
-                    .collect();
-                let (fused, seen) = if req.include_rrf_scores || req.tracing {
-                    let queries: Vec<_> = sub_queries.iter().map(|(query, _)| query.clone()).collect();
-                    let lists = searcher.search_candidate_lists(&queries, candidate_limit, None).await.map_err(crate::error::summa_error_to_status)?;
-                    let seen = lists.iter().fold(0u32, |sum, (_, seen)| sum.saturating_add(*seen));
-                    let borrowed: Vec<_> = lists.iter().zip(&sub_queries).map(|((list, _), (_, weight))| (list.as_slice(), *weight)).collect();
-                    let fused = searcher.fuse_candidate_lists(&borrowed, method, combiner, fused_limit).map_err(crate::error::summa_error_to_status)?;
+                if req.include_rrf_scores || req.tracing {
                     nomination_lists = lists;
-                    (fused, seen)
-                } else { searcher
-                    .search_fused_with_count(
-                        &query_refs,
-                        candidate_limit,
-                        fused_limit,
-                        method,
-                        combiner,
-                    )
-                    .await
-                    .map_err(crate::error::summa_error_to_status)? };
-                let rerank_config = rerank_setup.map(|config| (config, limit));
-                (fused, seen, rerank_config)
                 }
+                (results, seen, rerank_setup.map(|config| (config, limit)))
             } else {
-                let core_query = convert_query_with_rarity(
-                    query,
-                    searcher.schema(),
-                    Some(searcher.global_stats()),
-                    rarity,
-                    Some(index.directory().root()),
-                    &self.limits.shape,
-                )
-                .map_err(|e| Status::invalid_argument(format!("Invalid query: {}", e)))?;
+                let core_query = convert(query).map_err(|e| Status::invalid_argument(format!("Invalid query: {}", e)))?;
 
                 query_desc = core_query.to_string();
                 search_permit.describe(&query_desc);
@@ -947,60 +908,4 @@ pub fn text_field_infos(schema: &summa_core::Schema) -> Vec<TextFieldInfo> {
             }
         })
         .collect()
-}
-
-/// Ordinals an [`OrdinalWindow`] keeps for one hit, ascending: the `top`
-/// best-scoring distinct ordinals (ties: lower ordinal first), each widened by
-/// `radius` on both sides.
-fn window_ordinals(scores: &[OrdinalScore], top: u32, radius: u32) -> Vec<u32> {
-    let mut best: rustc_hash::FxHashMap<u32, f32> = rustc_hash::FxHashMap::default();
-    for row in scores {
-        best.entry(row.ordinal)
-            .and_modify(|score| *score = score.max(row.score))
-            .or_insert(row.score);
-    }
-    let mut ranked: Vec<(u32, f32)> = best.into_iter().collect();
-    ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    let mut kept: Vec<u32> = ranked
-        .into_iter()
-        .take(top as usize)
-        .flat_map(|(ordinal, _)| ordinal.saturating_sub(radius)..=ordinal.saturating_add(radius))
-        .collect();
-    kept.sort_unstable();
-    kept.dedup();
-    kept
-}
-
-#[cfg(test)]
-mod ordinal_window_tests {
-    use super::*;
-
-    fn scores(rows: &[(u32, f32)]) -> Vec<OrdinalScore> {
-        rows.iter()
-            .map(|&(ordinal, score)| OrdinalScore { ordinal, score })
-            .collect()
-    }
-
-    #[test]
-    fn keeps_the_best_ordinals_and_their_neighbours() {
-        let rows = scores(&[(40, 0.9), (3, 0.2), (0, 0.5), (41, 0.1), (900, 0.8)]);
-        assert_eq!(
-            window_ordinals(&rows, 2, 1),
-            vec![39, 40, 41, 899, 900, 901]
-        );
-        assert_eq!(window_ordinals(&rows, 3, 0), vec![0, 40, 900]);
-    }
-
-    #[test]
-    fn counts_each_ordinal_once_at_its_best_score() {
-        // Branches report the same ordinal separately; it must not take two
-        // of the `top` slots or lose to a weaker ordinal.
-        let rows = scores(&[(7, 0.1), (5, 0.6), (7, 0.9), (2, 0.6)]);
-        assert_eq!(window_ordinals(&rows, 2, 0), vec![2, 7]);
-    }
-
-    #[test]
-    fn no_scores_keep_nothing() {
-        assert!(window_ordinals(&[], 5, 2).is_empty());
-    }
 }

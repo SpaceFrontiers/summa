@@ -412,7 +412,7 @@ impl BrokerSearchService {
         route: &Route,
     ) -> Result<SearchResponse, Status> {
         let offset = req.offset;
-        let limit = req.limit;
+        let limit = crate::ranking::page_limit(req.limit);
         let window = offset.saturating_add(limit);
         if window > MAX_PARTITION_WINDOW {
             return Err(Status::invalid_argument(format!(

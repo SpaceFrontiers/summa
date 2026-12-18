@@ -98,8 +98,7 @@ The following execution changes are implemented (not yet deployed):
 
 These changes leave persisted bytes and scoring formulas unchanged. Phrase
 folding must still expose all matches when used as a mandatory constraint;
-bounded candidate rescoring is a separate, opt-in ranking policy. Same-build fixtures,
-score-bit comparisons, budget regressions and measured evidence belong in
+bounded candidate rescoring is a separate, opt-in ranking policy.
 
 ### Lazy phrase folding (implemented 2026-09-05)
 

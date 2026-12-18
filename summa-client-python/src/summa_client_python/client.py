@@ -1,6 +1,5 @@
 """Async Summa client implementation.
 
-All search types mirror the proto API structure exactly.
 See types.py for Query, Reranker definitions.
 """
 
@@ -39,8 +38,6 @@ from .types import (
 
 class SummaClient:
     """Async client for Summa search server.
-
-    All search types mirror the proto API structure exactly.
 
     Example:
         async with SummaClient("localhost:50051") as client:
@@ -500,16 +497,17 @@ class SummaClient:
         score_export: dict[str, Any] | None = None,
         include_rrf_scores: bool = False,
         tracing: bool = False,
+        time_budget_ms: int = 0,
+        ordinal_window: dict[str, Any] | None = None,
         timeout: float | None = None,
     ) -> SearchResponse:
         """Search for documents.
 
-        All parameters mirror the proto SearchRequest structure exactly.
         ``query`` is a dict with exactly one key matching the proto Query oneof.
 
         Args:
             index_name: Name of the index
-            query: Query dict with one key: "term", "match", "boolean",
+            query: Query dict with one key: "term", "match", "phrase", "boolean",
                 "sparse_vector", "dense_vector", "binary_dense_vector",
                 "boost", "range", "prefix", "all", or "fusion".
                 Fusion (hybrid union of sub-queries, top-level only):
@@ -526,6 +524,11 @@ class SummaClient:
                 to fusion hits, preserving the requested ranking. Default false.
             tracing: Preserve every shard's bounded branch nominations, query
                 provenance and selected results in response.trace. Default false.
+            time_budget_ms: Optional text execution budget. Check response.truncated
+                for early termination. Fusion requires zero.
+            ordinal_window: Select stored values near the best ordinals with
+                fields, top and radius. Windowed fields are lists aligned with
+                hit.field_ordinals. Include their names in fields_to_load.
 
         Returns:
             SearchResponse with hits
@@ -595,6 +598,10 @@ class SummaClient:
             l1=pb.L1Ranking(**l1) if l1 is not None else None,
             include_rrf_scores=include_rrf_scores,
             tracing=tracing,
+            time_budget_ms=time_budget_ms,
+            ordinal_window=pb.OrdinalWindow(**ordinal_window)
+            if ordinal_window is not None
+            else None,
             score_export=pb.ScoreExport(**score_export)
             if score_export is not None
             else None,
@@ -647,6 +654,9 @@ class SummaClient:
                     for vote in hit.rrf_contributions
                 ],
                 fields={k: _from_field_value_list(v) for k, v in hit.fields.items()},
+                field_ordinals={
+                    k: list(v.ordinals) for k, v in hit.fields.items() if v.ordinals
+                },
                 candidate_scores=CandidateScores(
                     document=dict(hit.candidate_scores.document),
                     passages=[
@@ -691,6 +701,7 @@ class SummaClient:
             ranking_method=response.ranking_method,
             seeded_document_passages=response.seeded_document_passages,
             truncated=response.truncated,
+            missing_partitions=response.missing_partitions,
             fusion_candidates=[
                 FusionCandidateList(
                     query_index=branch.query_index,
@@ -910,11 +921,11 @@ def _from_field_value(fv: pb.FieldValue) -> Any:
 def _from_field_value_list(fvl: pb.FieldValueList) -> Any:
     """Convert protobuf FieldValueList to Python value.
 
-    Single-value fields are unwrapped to a scalar.
-    Multi-value fields are returned as a list.
+    Windowed values stay in a list aligned with their ordinals. Other
+    single-value fields are unwrapped to a scalar.
     """
     values = [_from_field_value(v) for v in fvl.values]
-    if len(values) == 1:
+    if len(values) == 1 and not fvl.ordinals:
         return values[0]
     return values
 
@@ -959,6 +970,10 @@ def _build_query(q: dict[str, Any]) -> pb.Query:
                 field=m["field"],
                 text=m["text"],
                 tokenizer_hint=m.get("tokenizer_hint", ""),
+                max_terms=m.get("max_terms", 0),
+                heap_factor=m.get("heap_factor", 0.0),
+                proximity_weight=m.get("proximity_weight", 0.0),
+                proximity_window=m.get("proximity_window", 0),
             )
         )
 

@@ -131,6 +131,13 @@ results = await client.search(
 )
 ```
 
+A `match` accepts `max_terms`, `heap_factor`, `proximity_weight` and
+`proximity_window`, including inside Boolean and fusion queries. To read a
+stored passage and its neighbours, pass `fields_to_load=["span"]` and
+`ordinal_window={"fields": ["span"], "top": 1, "radius": 1}`. Pair
+`hit.field_ordinals["span"]` with `hit.fields["span"]` when present. Both
+are lists even for one value. A hit without matching passages omits the field.
+
 `get_document(index_name, hit.address)` uses the full segment/document address
 and returns `None` on `NOT_FOUND`.
 
@@ -147,6 +154,10 @@ See [candidate scoring](../docs/candidate-rescoring.md) for backfill, passage
 selection, expression limits, capability versions, and distributed behavior.
 
 ## Deadlines and errors
+
+Text searches accept `time_budget_ms` for early termination. Leave it at zero
+for fusion. Check `response.truncated` for an expired execution budget and
+`response.missing_partitions` for a partial broker read.
 
 RPCs accept `timeout` in seconds, overriding the constructor's `default_timeout`.
 gRPC failures raise `grpc.aio.AioRpcError`, except document `NOT_FOUND` as above.

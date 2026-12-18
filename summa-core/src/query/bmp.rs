@@ -2128,18 +2128,24 @@ const EXACT_FILTER_MAX_DOCS: u32 = 4096;
 /// traversal then prunes with bounds the exact pass does not have.
 const EXACT_FILTER_MIN_SELECTIVITY: u32 = 64;
 
-/// Whether `eligible` documents of a `segment_docs` segment are few enough,
-/// in number and in share, to score exactly instead of traversing.
-pub(crate) fn exact_filter_applies(eligible: u32, segment_docs: u32) -> bool {
-    eligible <= EXACT_FILTER_MAX_DOCS
-        && eligible.saturating_mul(EXACT_FILTER_MIN_SELECTIVITY) <= segment_docs
+/// Count eligible documents only until traversal is known to be preferable.
+/// Both sides of the selectivity comparison use segment documents, including
+/// documents with zero or multiple vectors.
+pub(crate) fn exact_filter_count(eligible: &super::DocBitset, segment_docs: u32) -> Option<u32> {
+    let limit = EXACT_FILTER_MAX_DOCS.min(segment_docs / EXACT_FILTER_MIN_SELECTIVITY);
+    // Check between batches so the inner population count can vectorize.
+    eligible.bits.chunks(256).try_fold(0u32, |count, words| {
+        let count = count + words.iter().map(|word| word.count_ones()).sum::<u32>();
+        (count <= limit).then_some(count)
+    })
 }
+
 /// Stored values (chunks) resolved for one exact pass. Long documents can hold
 /// thousands of values each; past this the traversal stays the bounded plan.
 const EXACT_FILTER_MAX_ROWS: usize = 65_536;
 
-/// Score every stored value of `eligible` (ascending document ids) and keep
-/// the best `k`, using retrieval's integer quantization so scores equal the
+/// Score every stored value of `eligible` (ascending document ids) using
+/// retrieval's integer quantization so scores equal the
 /// traversal's. Returns `None` when this segment cannot address documents
 /// (reordered without forward values) or the expansion exceeds its row cap;
 /// the caller then runs the ordinary traversal.
@@ -2159,25 +2165,47 @@ pub(crate) fn score_bmp_eligible_exact(
     let mut keys: Vec<(crate::DocId, u16)> = Vec::new();
     let mut targets: Vec<u32> = Vec::new();
     for doc in eligible {
-        let before = targets.len();
-        if let Some(forward) = forward {
-            for (ordinal, physical) in forward.for_document(doc) {
-                keys.push((doc, ordinal));
-                targets.push(physical);
+        let mut append = |(ordinal, physical)| {
+            if targets.len() == EXACT_FILTER_MAX_ROWS {
+                return false;
             }
+            keys.push((doc, ordinal));
+            targets.push(physical);
+            true
+        };
+        let fits = if let Some(forward) = forward {
+            forward.for_document(doc).all(&mut append)
         } else {
-            for (ordinal, physical) in index.ordered_slots_for_document(doc) {
-                keys.push((doc, ordinal));
-                targets.push(physical);
-            }
-        }
-        if targets.len() > EXACT_FILTER_MAX_ROWS {
+            index.ordered_slots_for_document(doc).all(append)
+        };
+        if !fits {
             return Ok(None);
         }
-        debug_assert!(targets[before..].windows(2).all(|pair| pair[0] < pair[1]));
     }
     let mut scores = vec![0.0f32; targets.len()];
     score_prepared_candidates(index, prepared, &targets, &mut scores)?;
+    // A raw top-k is safe only for one vector per document. Keep every
+    // positive ordinal for the shared document combiner, in the same score
+    // and ordinal order as the traversal. The expansion is bounded above.
+    if !index.is_single_valued() {
+        let mut rows: Vec<_> = keys
+            .into_iter()
+            .zip(scores)
+            .filter_map(|((doc_id, ordinal), score)| {
+                (score > 0.0).then_some(ScoredDoc {
+                    doc_id,
+                    ordinal,
+                    score,
+                })
+            })
+            .collect();
+        for doc in rows.chunk_by_mut(|a, b| a.doc_id == b.doc_id) {
+            doc.sort_unstable_by(|a, b| {
+                b.score.total_cmp(&a.score).then(a.ordinal.cmp(&b.ordinal))
+            });
+        }
+        return Ok(Some(rows));
+    }
     let mut collector = ScoreCollector::new(k);
     for (&(doc, ordinal), &score) in keys.iter().zip(&scores) {
         // The traversal never reports a value without a matching dimension.
@@ -2202,6 +2230,18 @@ mod tests {
         CompressedGrid, CompressedGridLayout, GRID_GROUP_CELLS, GridKernels, ResolvedGridGroup,
         bit_width, pack_group,
     };
+
+    #[test]
+    fn exact_filter_requires_both_document_limits() {
+        let mut docs = crate::query::DocBitset::new(4097 * 64);
+        for doc in 0..4096 {
+            docs.set(doc);
+        }
+        assert_eq!(super::exact_filter_count(&docs, 4096 * 64), Some(4096));
+        assert_eq!(super::exact_filter_count(&docs, 4096 * 64 - 1), None);
+        docs.set(4097 * 64 - 1);
+        assert_eq!(super::exact_filter_count(&docs, 4097 * 64), None);
+    }
 
     #[test]
     fn sparse_block_scoring_preserves_touched_slots_across_phases_and_word_boundaries() {

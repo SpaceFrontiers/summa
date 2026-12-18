@@ -27,8 +27,9 @@ Paths above are relative to `summa-<crate>/src`. This is a responsibility map,
 not a strict acyclic module graph: existing sibling integrations are allowed.
 The harness checks crate dependency boundaries. Server and broker may use the
 source-only `summa-proto` build dependency to package the canonical schemas and
-shared mutation validation; protocol ownership stays in that crate. Storage must not gain an RPC,
-training, or UI dependency to implement an adapter feature.
+shared mutation and ordinal-window logic. Protocol ownership stays in that
+crate. Storage must not gain an RPC, training, or UI dependency to implement
+an adapter feature.
 
 ### Splitting and naming
 
@@ -40,6 +41,7 @@ training, or UI dependency to implement an adapter feature.
   change, not at an arbitrary line count. Keep orchestration in `mod.rs` (or the
   existing parent `.rs`); keep helpers and tests with the policy they exercise.
 - Default to private or `pub(super)`. Preserve existing public re-exports during
+  internal refactoring.
 - Put reusable test fixtures in the narrowest shared test module. Name tests for
   observable behavior; keep cross-layer regressions at the index/RPC boundary.
 - A change to a format, setting, or capability must update its docs, defaults,
@@ -134,9 +136,8 @@ References: [metadata pinning](hot-metadata-pinning.md),
   candidate checks. Preserve missing, first-value, ordinal, and numeric semantics.
 - Keep synchronization at the frequency required by the protocol. A relaxed
   atomic is still shared memory traffic; stale pruning hints and lifecycle
-  publication have different correctness requirements. Never weaken ordering
-
-reproduction commands, and the limits of the measurements.
+  publication have different correctness requirements. Preserve the ordering
+  needed for readers to observe a fully published generation.
 
 ## Durability and failure semantics
 
@@ -187,6 +188,12 @@ exit code. `--plan` lists commands without running checks.
 | Portable core       | Native without sync; `cd summa-wasm && bash build.sh && npm ci && npm test`                                       |
 
 ### Performance protocol
+
+Compare the same workload and index on the baseline and changed revisions.
+Record the hardware, build profile, query mix, concurrency, warmup and cache
+state. Check hits, scores and ordinals before interpreting timings. Report
+the measured range, reproduction commands and limits of the comparison.
+Separate isolated kernel measurements from end-to-end search latency.
 
 ### Optional Linux payload backend validation
 

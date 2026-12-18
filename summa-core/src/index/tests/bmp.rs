@@ -4259,3 +4259,84 @@ async fn test_bmp_selective_filter_scores_eligible_documents_beyond_the_gamma_ca
         }
     }
 }
+
+#[tokio::test]
+async fn exact_bmp_aggregates_eligible_ordinals_before_limiting_documents() {
+    check_exact_bmp_document_limit().await;
+}
+
+#[cfg(feature = "sync")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_bmp_document_limit_on_the_sync_path() {
+    check_exact_bmp_document_limit().await;
+}
+
+async fn check_exact_bmp_document_limit() {
+    use crate::query::{FilteredQuery, MultiValueCombiner, RangeQuery};
+    use std::sync::Arc;
+    let mut sb = SchemaBuilder::default();
+    let allowed = sb.add_u64_field("allowed", true, false);
+    sb.set_fast(allowed, true);
+    let sparse = sb.add_sparse_vector_field_with_config(
+        "sparse",
+        true,
+        true,
+        SparseVectorConfig {
+            format: SparseFormat::Bmp,
+            weight_quantization: WeightQuantization::UInt8,
+            bmp_block_size: 32,
+            dims: Some(2),
+            max_weight: Some(5.0),
+            ..Default::default()
+        },
+    );
+    sb.set_multi(sparse, true);
+    let dir = RamDirectory::new();
+    let config = IndexConfig::default();
+    let mut writer = IndexWriter::create(dir.clone(), sb.build(), config.clone())
+        .await
+        .unwrap();
+    for id in 0..256 {
+        let mut doc = Document::new();
+        // Three eligible documents out of 256, including one missing the
+        // field. Six vectors alone would not meet the 1-in-64 threshold.
+        doc.add_u64(allowed, u64::from(id < 3));
+        let count = match id {
+            0 => 5,
+            1 => 1,
+            _ => 0,
+        };
+        for _ in 0..count {
+            doc.add_sparse_vector(sparse, vec![(0, if id == 0 { 4.0 } else { 1.0 })]);
+        }
+        writer.add_document(doc).unwrap();
+    }
+    writer.commit().await.unwrap();
+    let index = Index::open(dir, config).await.unwrap();
+    let searcher = index.reader().await.unwrap().searcher().await.unwrap();
+    for combiner in [
+        MultiValueCombiner::Max,
+        MultiValueCombiner::Avg,
+        MultiValueCombiner::Sum,
+        MultiValueCombiner::default(),
+    ] {
+        let sparse_query = SparseVectorQuery::new(sparse, vec![(0, 1.0)]).with_combiner(combiner);
+        let range = || RangeQuery::u64(allowed, Some(1), Some(1));
+        let common = FilteredQuery::new(Arc::new(sparse_query.clone()), vec![Arc::new(range())]);
+        let boolean = crate::BooleanQuery::new()
+            .must(range())
+            .should(sparse_query);
+        for query in [&common as &dyn crate::Query, &boolean] {
+            let wide = searcher.search(query, 10).await.unwrap();
+            let small = searcher.search(query, 2).await.unwrap();
+            assert_eq!(
+                wide.iter().map(|hit| hit.doc_id).collect::<Vec<_>>(),
+                [0, 1]
+            );
+            assert_eq!(small, wide, "{combiner:?}");
+            if combiner == MultiValueCombiner::Sum {
+                assert!((small[0].score - 20.0).abs() < 0.01);
+            }
+        }
+    }
+}

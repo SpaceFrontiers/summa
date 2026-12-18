@@ -3,7 +3,7 @@
 # requires-python = ">=3.12"
 # dependencies = ["markdown-it-py==4.0.0"]
 # ///
-"""Check repository Markdown links, guide navigation.
+"""Check repository Markdown links, guide navigation and empty sections.
 
 Run from any directory with `uv run /path/to/repository/scripts/check_docs.py`.
 External URLs are deliberately excluded from this deterministic CI check.
@@ -43,6 +43,7 @@ def parse_document(path):
     tokens = MARKDOWN.parse(path.read_text())
     anchors = set()
     links = []
+    empty_sections = []
     for i, token in enumerate(tokens):
         if token.type == "heading_open":
             children = tokens[i + 1].children or []
@@ -51,6 +52,19 @@ def parse_document(path):
                 for t in children
                 if t.type in {"text", "code_inline", "image"}
             )
+            # CommonMark headings use three tokens (open, inline, close).
+            # Check ATX sections. YAML front matter can parse as a Setext
+            # heading. A subheading counts as content for its parent.
+            following = tokens[i + 3] if i + 3 < len(tokens) else None
+            if (
+                token.level == 0
+                and token.markup.startswith("#")
+                and (
+                    following is None
+                    or (following.type == "heading_open" and following.tag <= token.tag)
+                )
+            ):
+                empty_sections.append((token.map[0] + 1, text))
             slug = "".join(
                 ch
                 for ch in text.lower()
@@ -73,7 +87,7 @@ def parse_document(path):
                 html.feed(child.content)
                 anchors.update(html.anchors)
                 links.extend((url, line) for url in html.links)
-    return anchors, links
+    return anchors, links, empty_sections
 
 
 def check(root, paths):
@@ -81,7 +95,9 @@ def check(root, paths):
     errors = []
     linked_from_index = set()
     link_count = 0
-    for path, (_, links) in documents.items():
+    for path, (_, links, empty_sections) in documents.items():
+        for line, heading in empty_sections:
+            errors.append(f"{path.relative_to(root)}:{line}: empty section: {heading}")
         for url, line in links:
             parsed = urlsplit(url)
             if parsed.scheme or parsed.netloc:

@@ -266,7 +266,8 @@ metadata format; see [compatibility](compatibility.md).
   is the anytime knob: the deadline travels on `SharedThreshold`, every text
   MaxScore executor reads the clock once per 4,096 loop iterations and stops
   at expiry with the results collected so far, and `SearchResponse.truncated`
-  reports that it fired. Because the field-level BP pass clusters similar
+  reports that it fired. Top-level fusion requires complete nomination and
+  rejects a nonzero execution budget. Because the field-level BP pass clusters similar
   chunks, document order already approximates "best ranges first" (Mackenzie,
   Petri, Moffat, "Anytime Ranking on Document-Ordered Indexes", TOIS 2022);
   ordering the traversal by superblock bound instead of position is the
@@ -274,9 +275,11 @@ metadata format; see [compatibility](compatibility.md).
   budget in arXiv:2608.00229 (Hierarchical BM25) recovers 0.85–0.92 of the
   exhaustive score on a topically ordered corpus; that is the same knob
   without a second cluster index.
-- **Long queries** (implemented 2026-09-03). `MatchQuery.max_terms` caps a
-  match at its highest-idf terms (static query pruning, query order kept;
-  `cap_terms` runs before each text finisher). Beyond ~24 terms MaxScore's
+- **Long queries**. The server keeps the rarest distinct tokens in query
+  order once during conversion, using index-wide or shared broker frequencies
+  for branches and filters. The statistics prepass sees every token.
+  `MatchQuery.max_terms` overrides the [field cap](schema.md), which defaults
+  to 20. The maximum is 64. Beyond ~24 terms MaxScore's
   essential set collapses; whether the residual deserves Block-Max WAND
   (Ding & Suel, SIGIR 2011; variable-sized blocks, Mallia et al., SIGIR 2017)
   is a measurement question on a real generation.

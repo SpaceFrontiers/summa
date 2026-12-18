@@ -400,9 +400,7 @@ are cheap insurance for long, multi-turn rollouts:
   gradients and destabilize; down-weighting them is the same failure family as SID-1's
   OOV-token blowup — another reason to keep the length-biased normalizer and watch token entropy.
 
-### 11.6 Harden the environment against reward hacking
-
-### 11.7 Infra blueprint
+### 11.6 Infra blueprint
 
 **AgentRL** (2510.04206) is the closest published infra match to what §6 describes:
 fully-**asynchronous generation↔training**, a **unified function-call API** across

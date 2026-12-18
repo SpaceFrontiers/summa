@@ -15,6 +15,11 @@ pub const DEFAULT_MAX_TRANSFER_BYTES: usize = 64 * 1024 * 1024;
 const MAX_WINDOW: usize = 10_000;
 const MAX_ROWS: usize = 2_000_000;
 
+/// A broker merging multiple pages must choose one depth for all shards.
+pub fn page_limit(limit: u32) -> u32 {
+    if limit == 0 { 10 } else { limit }
+}
+
 pub struct CoordinatorPlan {
     pub shard_request: proto::SearchRequest,
     request: proto::SearchRequest,
@@ -124,8 +129,9 @@ impl CoordinatorPlan {
                 "coordinator transfer budget must allow at least one byte per shard",
             ));
         }
-        if request.limit == 0 {
-            request.limit = 10;
+        request.limit = page_limit(request.limit);
+        if let Some(window) = &request.ordinal_window {
+            proto::validate_ordinal_window(window, &request.fields_to_load)?;
         }
         let window = request.offset as usize + request.limit as usize;
         if window > MAX_WINDOW || shards == 0 {
@@ -301,7 +307,18 @@ impl CoordinatorPlan {
         let mut shard_request = request.clone();
         shard_request.offset = 0;
         shard_request.limit = window as u32;
+        // Raw nominations and the constant RRF export formula cannot select
+        // winning passages. Keep their stored values in this snapshot under
+        // the same shard and aggregate byte limits, then window the final page.
+        if !passthrough && model.as_ref().is_none_or(RankingModel::needs_rrf) {
+            shard_request.ordinal_window = None;
+        }
         if model.is_some() {
+            if let Some(window) = &mut shard_request.ordinal_window {
+                // Extra rows exported for the combiner are internal. Only
+                // ordinals visible on the final hit may seed its window.
+                window.top = window.top.min(output_passages as u32);
+            }
             // Same formula on each shard: local top window is sufficient for
             // exact global top window. Export enough evidence to reapply the
             // formula at the coordinator without transferring discarded docs.
@@ -626,6 +643,7 @@ impl CoordinatorPlan {
             {
                 self.annotate_rrf(&lists, &mut response)?;
             }
+            self.apply_ordinal_window(&mut response)?;
             check_transfer_size(
                 response.encoded_len(),
                 self.max_transfer_bytes,
@@ -771,12 +789,45 @@ impl CoordinatorPlan {
             let lists: Vec<_> = lists.into_iter().map(|(list, _)| list).collect();
             self.annotate_rrf(&lists, &mut response)?;
         }
+        self.apply_ordinal_window(&mut response)?;
         check_transfer_size(
             response.encoded_len(),
             self.max_transfer_bytes,
             "traced response",
         )?;
         Ok(response)
+    }
+
+    fn apply_ordinal_window(&self, response: &mut proto::SearchResponse) -> Result<(), Status> {
+        let Some(window) = &self.request.ordinal_window else {
+            return Ok(());
+        };
+        if self.shard_request.ordinal_window.is_some() {
+            return Ok(());
+        }
+        for hit in &mut response.hits {
+            let kept = proto::window_ordinals(&hit.ordinal_scores, window.top, window.radius);
+            for (name, field) in &mut hit.fields {
+                if !window.fields.contains(name) {
+                    continue;
+                }
+                if !field.ordinals.is_empty() {
+                    return Err(incompatible(
+                        "backend returned pre-windowed candidate values",
+                    ));
+                }
+                let mut values = std::mem::take(&mut field.values);
+                for &ordinal in &kept {
+                    if let Some(value) = values.get_mut(ordinal as usize) {
+                        field.values.push(std::mem::take(value));
+                        field.ordinals.push(ordinal);
+                    }
+                }
+            }
+            hit.fields
+                .retain(|name, field| !field.values.is_empty() || !window.fields.contains(name));
+        }
+        Ok(())
     }
 
     fn fusion(&self) -> &proto::FusionQuery {
@@ -850,6 +901,91 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    fn passage_fields() -> HashMap<String, proto::FieldValueList> {
+        HashMap::from([(
+            "spans".into(),
+            proto::FieldValueList {
+                ordinals: Vec::new(),
+                values: ["zero", "one"]
+                    .into_iter()
+                    .map(|value| proto::FieldValue {
+                        value: Some(proto::field_value::Value::Text(value.into())),
+                    })
+                    .collect(),
+            },
+        )])
+    }
+
+    fn request_best_passage(req: &mut proto::SearchRequest) {
+        req.fields_to_load = vec!["spans".into()];
+        req.ordinal_window = Some(proto::OrdinalWindow {
+            fields: req.fields_to_load.clone(),
+            top: 1,
+            radius: 0,
+        });
+    }
+
+    #[test]
+    fn coordinator_validates_window_before_removing_it_from_shard_request() {
+        let mut req = request(false);
+        request_best_passage(&mut req);
+        req.ordinal_window.as_mut().unwrap().top = 0;
+        assert!(
+            matches!(CoordinatorPlan::new(req, 1, DEFAULT_MAX_TRANSFER_BYTES), Err(status) if status.code() == tonic::Code::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn window_follows_global_fusion_winner() {
+        let mut req = request(false);
+        request_best_passage(&mut req);
+        let plan = CoordinatorPlan::new(req, 1, DEFAULT_MAX_TRANSFER_BYTES).unwrap();
+        assert!(plan.shard_request.ordinal_window.is_none());
+        // Branch x prefers ordinal zero. Both branches support ordinal one.
+        let raw = [vec![(0, 10.0), (1, 9.0)], vec![(1, 5.0)]];
+        let scores = |v: &[(u32, f32)]| {
+            v.iter()
+                .map(|&(ordinal, score)| proto::OrdinalScore { ordinal, score })
+                .collect::<Vec<_>>()
+        };
+        let response = proto::SearchResponse {
+            ranking_method: "fusion_candidates_v1".into(),
+            hits: vec![proto::SearchHit {
+                address: address(1, 1),
+                ordinal_scores: scores(&raw.concat()),
+                fields: passage_fields(),
+                ..Default::default()
+            }],
+            fusion_candidates: raw
+                .iter()
+                .enumerate()
+                .map(|(i, v)| proto::FusionCandidateList {
+                    query_index: i as u32,
+                    candidates: vec![proto::FusionCandidate {
+                        address: address(1, 1),
+                        score: v[0].1,
+                        ordinal_scores: scores(v),
+                    }],
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let result = plan.finish(vec![response]).unwrap();
+        let hit = &result.hits[0];
+        let best = hit
+            .ordinal_scores
+            .iter()
+            .max_by(|a, b| a.score.total_cmp(&b.score))
+            .unwrap()
+            .ordinal;
+        assert_eq!(best, 1);
+        assert_eq!(hit.fields["spans"].ordinals, vec![best]);
+        assert_eq!(
+            hit.fields["spans"].values,
+            passage_fields()["spans"].values[1..]
+        );
     }
 
     #[test]
@@ -1143,7 +1279,10 @@ mod tests {
             unreachable!()
         };
         fusion.combiner = proto::MultiValueCombiner::CombinerAvg as i32;
+        request_best_passage(&mut req);
+        req.ordinal_window.as_mut().unwrap().top = 3;
         let avg = CoordinatorPlan::new(req, 2, DEFAULT_MAX_TRANSFER_BYTES).unwrap();
+        assert_eq!(avg.shard_request.ordinal_window.unwrap().top, 1);
         assert_eq!(
             avg.shard_request
                 .score_export
@@ -1368,6 +1507,7 @@ mod tests {
     #[test]
     fn rrf_formula_retains_passages_that_lose_shard_local_l1_max() {
         let mut req = request(true);
+        request_best_passage(&mut req);
         req.include_rrf_scores = true;
         let model = req.l1.as_mut().unwrap();
         model.formula = "x + 1000 * rrf".into();
@@ -1393,6 +1533,7 @@ mod tests {
             hits: vec![proto::SearchHit {
                 address: address(1, 0),
                 score: 0.0,
+                fields: passage_fields(),
                 candidate_scores: Some(proto::CandidateScores {
                     document: HashMap::new(),
                     scored_passages: 2,
@@ -1432,6 +1573,7 @@ mod tests {
         };
         let result = plan.finish(vec![response.clone()]).unwrap();
         assert_eq!(result.hits[0].ordinal_scores[0].ordinal, 1);
+        assert_eq!(result.hits[0].fields["spans"].ordinals, vec![1]);
         assert_eq!(
             result.hits[0].score,
             (f64::from(1.9f32) + 1000.0 * f64::from(1.0f32 / 61.0)) as f32

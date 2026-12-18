@@ -28,6 +28,33 @@ index e2e {
 }
 "#;
 
+// ListIndexes can expose a new index after discovery on just one shard.
+// These fixtures place the index on every backend and immediately write to it.
+async fn wait_for_partitioned_index(broker: &support::BrokerProc, name: &str, shards: usize) {
+    let mut admin = support::broker_admin_client(broker).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let backends = admin
+            .get_backends(support::broker_proto::GetBackendsRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .backends;
+        if backends.len() == shards
+            && backends.iter().all(|backend| {
+                backend.health == "healthy" && backend.indexes.iter().any(|index| index == name)
+            })
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "incomplete discovery for {name}: {backends:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the summa-server binary; see module docs"]
 async fn partitioned_binary_filters_and_passage_bounds_survive_real_rpc() {
@@ -48,7 +75,7 @@ async fn partitioned_binary_filters_and_passage_bounds_survive_real_rpc() {
         index_name: name.into(),
         schema: format!("index {name} {{ field id: text<raw> [primary, indexed, stored] field type: text<raw> [indexed] field binary: binary_dense_vector<128> [indexed<ivf, num_clusters: 4, nprobe: 4, prefix_bits: 32, prefix_rerank: 4>, stored<multi>] }}"),
     }).await.unwrap();
-    wait_for_indexes(&broker, &[name], Duration::from_secs(10)).await;
+    wait_for_partitioned_index(&broker, name, 2).await;
     for (shard, server) in servers.iter().enumerate() {
         let mut index = direct_index_client(&server.addr).await;
         let documents = [("blocked", 255), ("allowed", 127)]
@@ -100,46 +127,43 @@ async fn partitioned_binary_filters_and_passage_bounds_survive_real_rpc() {
         .unwrap()
         .into_inner();
     assert_eq!(info.binary_retrieval_version, 1);
-    let result = search
-        .search(SearchRequest {
-            index_name: name.into(),
-            limit: 2,
-            tracing: true,
-            query: Some(Query {
-                query: Some(query::Query::Fusion(FusionQuery {
-                    method: FusionMethod::FusionCandidates as i32,
-                    candidate_depth: 1,
-                    queries: vec![WeightedQuery {
-                        name: "body_binary".into(),
-                        scope: ScoreScope::Chunk as i32,
-                        query: Some(Query {
-                            query: Some(query::Query::BinaryDenseVector(BinaryDenseVectorQuery {
-                                field: "binary".into(),
-                                vector: vec![255; 16],
-                                combiner: MultiValueCombiner::CombinerMax as i32,
-                                nprobe: 4,
-                                prefix_rerank: 64,
-                                max_ordinals_per_doc: 3,
-                                ..Default::default()
-                            })),
-                        }),
-                        ..Default::default()
-                    }],
-                    filters: vec![Query {
-                        query: Some(query::Query::Term(TermQuery {
-                            field: "type".into(),
-                            term: "allowed".into(),
+    let mut request = SearchRequest {
+        index_name: name.into(),
+        limit: 2,
+        tracing: true,
+        query: Some(Query {
+            query: Some(query::Query::Fusion(FusionQuery {
+                method: FusionMethod::FusionCandidates as i32,
+                candidate_depth: 1,
+                queries: vec![WeightedQuery {
+                    name: "body_binary".into(),
+                    scope: ScoreScope::Chunk as i32,
+                    query: Some(Query {
+                        query: Some(query::Query::BinaryDenseVector(BinaryDenseVectorQuery {
+                            field: "binary".into(),
+                            vector: vec![255; 16],
+                            combiner: MultiValueCombiner::CombinerMax as i32,
+                            nprobe: 4,
+                            prefix_rerank: 64,
+                            max_ordinals_per_doc: 3,
                             ..Default::default()
                         })),
-                    }],
+                    }),
                     ..Default::default()
-                })),
-            }),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .into_inner();
+                }],
+                filters: vec![Query {
+                    query: Some(query::Query::Term(TermQuery {
+                        field: "type".into(),
+                        term: "allowed".into(),
+                        ..Default::default()
+                    })),
+                }],
+                ..Default::default()
+            })),
+        }),
+        ..Default::default()
+    };
+    let result = search.search(request.clone()).await.unwrap().into_inner();
     assert_eq!(result.hits.len(), 2);
     let trace = result.trace.unwrap();
     assert_eq!(trace.shards.len(), 2);
@@ -149,6 +173,35 @@ async fn partitioned_binary_filters_and_passage_bounds_survive_real_rpc() {
         let hit = &shard.queries[0].candidates[0];
         assert_eq!(hit.score, 0.875);
         assert_eq!(hit.ordinal_scores.len(), 3);
+    }
+
+    // Global fusion needs the original values from both shards. A radius
+    // around the best position should also recover non-nominated neighbours.
+    let Some(query::Query::Fusion(fusion)) = request.query.as_mut().unwrap().query.as_mut() else {
+        unreachable!()
+    };
+    fusion.method = FusionMethod::FusionRrf as i32;
+    fusion.candidate_depth = 0;
+    request.fields_to_load = vec!["binary".into(), "id".into()];
+    request.ordinal_window = Some(OrdinalWindow {
+        fields: vec!["binary".into()],
+        top: 1,
+        radius: 3,
+    });
+    let page = search.search(request).await.unwrap().into_inner();
+    assert_eq!(page.hits.len(), 2);
+    for hit in page.hits {
+        let best = hit
+            .ordinal_scores
+            .iter()
+            .min_by(|a, b| b.score.total_cmp(&a.score).then(a.ordinal.cmp(&b.ordinal)))
+            .unwrap()
+            .ordinal;
+        let expected: Vec<_> = (best.saturating_sub(3)..=(best + 3).min(15)).collect();
+        assert!(expected.len() > 3);
+        assert_eq!(hit.fields["binary"].ordinals, expected);
+        assert_eq!(hit.fields["binary"].values.len(), expected.len());
+        assert!(hit.fields["id"].ordinals.is_empty());
     }
 }
 
@@ -539,7 +592,7 @@ async fn broker_ranks_and_exports_long_phrase_features_without_dropping_terms() 
             })
             .await
             .unwrap();
-        wait_for_indexes(&broker, &[index_name], Duration::from_secs(10)).await;
+        wait_for_partitioned_index(&broker, index_name, 2).await;
         let terms: Vec<_> = (0..256).map(|i| format!("term{i}")).collect();
         let mut wrong_word = terms.clone();
         wrong_word[64] = "different".into();
@@ -733,7 +786,7 @@ async fn partitioned_fusion_uses_global_text_stats_and_exclusion_filters() {
         })
         .await
         .unwrap();
-    wait_for_indexes(&broker, &[index_name], Duration::from_secs(10)).await;
+    wait_for_partitioned_index(&broker, index_name, 2).await;
     let typed_doc = |id: &str, title: &str, kind: &str| {
         let mut document = doc(id, title);
         document.fields.push(FieldEntry {
@@ -1137,7 +1190,7 @@ async fn partitioned_mutations_route_exact_keys_and_remove_all_document_chunks()
     index.create_index(CreateIndexRequest {
         index_name: name.into(), schema: format!("index {name} {{\n field id: text<raw> [primary, indexed, stored]\n field title: text<simple> [indexed<chunked, token_position>]\n }}"),
     }).await.unwrap();
-    wait_for_indexes(&broker, &[name], Duration::from_secs(10)).await;
+    wait_for_partitioned_index(&broker, name, 2).await;
     let documents = (0..4)
         .map(|i| {
             let mut document = doc(&format!("doc{i}"), "oldhead needle");
@@ -1424,7 +1477,7 @@ async fn partial_partition_reads_survive_a_stopped_partition() {
         })
         .await
         .unwrap();
-    wait_for_indexes(&broker, &[index_name], Duration::from_secs(10)).await;
+    wait_for_partitioned_index(&broker, index_name, 3).await;
     let documents = (0..60)
         .map(|i| doc(&format!("doc-{i}"), &format!("quantum note {i}")))
         .collect();

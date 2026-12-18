@@ -11,6 +11,7 @@ pub fn write_sources(directory: &Path) -> io::Result<()> {
         ("summa.proto", include_str!("../summa.proto")),
         ("summa-broker.proto", include_str!("../summa-broker.proto")),
         ("mutations.rs", include_str!("../mutations.rs")),
+        ("ordinal_window.rs", include_str!("../ordinal_window.rs")),
     ] {
         std::fs::write(directory.join(name), contents)?;
     }

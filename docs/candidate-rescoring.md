@@ -47,16 +47,12 @@ physical document/ordinal/length columns followed by one `u32` physical slot
 per logical-order row. This shares existing keys and lengths (4 additional
 bytes/chunk) rather than duplicating logical keys in another file. Ordered
 sections retain kind 0 with no extra bytes. Build/reorder constructs this
-permutation; merge streams it with physical-slot base remapping. Legacy reordered
-maps require explicit reorder, while ordered V1/V2 maps remain directly usable.
-This is an addressing index of the existing chunk metadata, not a text scorer or
-a separately published derived sidecar. Normal merge never sorts corpus-sized
-metadata; all patch buffers are bounded. V3 rejects an unordered kind-0 section.
-Pure legacy unordered maps retain V2 on ordinary merge; mixing them with
-prepared maps fails with explicit Reorder guidance. Reorder upgrades legacy
-chunk maps even when no BP permutation is planned, retaining token totals.
-Its map columns, largest logical-slot permutation, length columns and retained
-BP plans are admitted against the existing reorder memory budget.
+permutation; merge streams it with physical-slot base remapping. Readers accept
+CHNK versions 3–5. Rebuild indexes containing V1 or V2 maps before opening
+or merging them, even if their rows are already ordered. See
+[index compatibility](compatibility.md). V3 rejects unordered kind-0
+sections. Reorder accounts for map columns, the largest logical-slot
+permutation, length columns and retained BP plans in its memory budget.
 
 ## Objective and invariants
 
@@ -418,10 +414,9 @@ kernels. Sparse scoring probes the stored quantized impacts for every retained
 query dimension, even when that dimension did not nominate the candidate.
 
 Dense flat storage already supports logical document/ordinal lookup. Current BMP
-uses quantized forward vectors inside `.sparse`; CHNK V3 uses addressed chunk
-metadata inside `.chunks`. Ordered legacy maps can be searched directly;
-Unordered BMP maps without forward storage and unordered text maps require
-explicit Reorder before their missing cells can be backfilled. BMP storage is optional per field via
+uses quantized forward vectors inside `.sparse`. CHNK V3–V5 use chunk metadata
+inside `.chunks`. Ordered maps support direct lookup and reordered text uses
+the logical-slot permutation. BMP storage is optional per field via
 `bmp_forward_index` (default true). With it disabled, ordered BMP maps locate
 candidates by binary search and score their query-term postings in selected
 blocks. BP-reordered BMP maps need this setting enabled and explicit
