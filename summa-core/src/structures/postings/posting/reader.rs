@@ -111,6 +111,22 @@ impl PostingListReader {
         self.decode(range, bytes)
     }
 
+    pub(crate) async fn probe_frequencies(
+        &self,
+        range: Range<u64>,
+        doc_freq: u32,
+        candidates: &[u32],
+    ) -> io::Result<Option<Vec<Option<u32>>>> {
+        Self::check_range(&self.file, &range)?;
+        super::selective::probe(
+            &self.file.slice(range),
+            doc_freq,
+            candidates,
+            &self.content_error,
+        )
+        .await
+    }
+
     #[cfg(feature = "sync")]
     pub(crate) fn read_sync(&self, range: Range<u64>) -> io::Result<BlockPostingList> {
         Self::check_range(&self.file, &range)?;

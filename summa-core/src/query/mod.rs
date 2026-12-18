@@ -83,6 +83,7 @@ mod scoring;
 #[cfg(test)]
 mod scoring_tests;
 pub(crate) mod seismic;
+mod selective_and;
 mod term;
 mod term_pattern;
 mod term_union;

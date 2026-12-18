@@ -156,9 +156,8 @@ pub(super) fn compute_term_idf_from_df(
         }
     }
     let num_docs = reader.text_corpus_size(field);
-    let doc_freq = doc_freq as f32;
     (
-        super::bm25_idf(doc_freq, num_docs),
+        super::bm25_idf(doc_freq as f32, num_docs),
         reader.avg_field_len(field),
     )
 }

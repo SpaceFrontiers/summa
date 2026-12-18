@@ -195,6 +195,26 @@ Legacy document-indexed positions retain their existing materializing decoder.
 
 <a id="bounded-reuse-of-posting-validation"></a>
 
+### Selective remote conjunctions
+
+Ranked, unpositioned conjunctions of ordinary same-field MUST terms on a lazy
+posting file check the required terms in the dictionary before reading
+postings. An absent term ends that segment. For a selective conjunction the
+rarest term supplies the complete candidate set. The reader uses the BPL2
+footer and L1 document ends to locate L0 groups, then coalesces nearby directory
+and payload ranges. Selected blocks use the existing posting decoders. Ranking
+uses the original document frequencies, query-order BM25 addition and the
+standard score heap, including its tie rules.
+
+The planner currently admits leads of at most 512 postings and looks for
+another required term with at least 4,096 postings. For each interleaved
+extent of at least 16 KiB, probing reads up to 16 coalesced ranges per directory
+or payload batch. Footer, directory and payload bytes together are capped at
+one quarter of the extent and 512 KiB. Compact descriptors, smaller extents
+and probes that exceed the budget use the full reader. Complete membership
+and position-aware requests keep their existing plans. Failures reading
+selected ranges propagate to the caller.
+
 ### Footer flags describe stored layout
 
 The unknown-bit mask is the compile-time constant `0xff`, one test per footer.

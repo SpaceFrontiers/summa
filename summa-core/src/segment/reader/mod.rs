@@ -2794,14 +2794,25 @@ impl SegmentReader {
     /// Document frequency from dictionary metadata, without posting payload I/O.
     /// Async counterpart of `text_doc_freq_sync` for portable statistics.
     pub(crate) async fn text_doc_freq(&self, field: Field, term: &[u8]) -> Result<u32> {
+        Ok(self
+            .text_term_info(field, term)
+            .await?
+            .map_or(0, |info| info.doc_freq()))
+    }
+
+    pub(crate) fn has_lazy_postings(&self) -> bool {
+        !self.postings.file().is_sync()
+    }
+
+    pub(crate) async fn text_term_info(
+        &self,
+        field: Field,
+        term: &[u8],
+    ) -> Result<Option<TermInfo>> {
         let mut key = Vec::with_capacity(4 + term.len());
         key.extend_from_slice(&field.0.to_le_bytes());
         key.extend_from_slice(term);
-        Ok(self
-            .term_dict
-            .get(&key)
-            .await?
-            .map_or(0, |info| info.doc_freq()))
+        Ok(self.term_dict.get(&key).await?)
     }
 
     /// Get posting list for a term (async - loads on demand)
@@ -2813,54 +2824,50 @@ impl SegmentReader {
         field: Field,
         term: &[u8],
     ) -> Result<Option<BlockPostingList>> {
-        log::debug!(
-            "SegmentReader::get_postings field={} term_len={}",
-            field.0,
-            term.len()
-        );
-
-        // Build key: field_id + term
-        let mut key = Vec::with_capacity(4 + term.len());
-        key.extend_from_slice(&field.0.to_le_bytes());
-        key.extend_from_slice(term);
-
-        // Look up in term dictionary
-        let term_info = match self.term_dict.get(&key).await? {
-            Some(info) => {
-                log::debug!("SegmentReader::get_postings found term_info");
-                info
-            }
-            None => {
-                log::debug!("SegmentReader::get_postings term not found");
-                return Ok(None);
-            }
-        };
-
-        // Check if posting list is inlined
-        if let Some((doc_ids, term_freqs)) = term_info.decode_inline() {
-            // Build BlockPostingList from inline data (no I/O needed!)
-            let mut posting_list = crate::structures::PostingList::with_capacity(doc_ids.len());
-            for (doc_id, tf) in doc_ids.into_iter().zip(term_freqs) {
-                posting_list.push(doc_id, tf);
-            }
-            let block_list = BlockPostingList::from_posting_list(&posting_list)?;
-            return Ok(Some(block_list));
+        match self.text_term_info(field, term).await? {
+            Some(info) => self.read_text_postings(&info).await.map(Some),
+            None => Ok(None),
         }
+    }
 
-        // External posting list - read from postings file handle (lazy - HTTP range request)
-        let (posting_offset, posting_len) = term_info.external_info().ok_or_else(|| {
+    pub(crate) async fn read_text_postings(&self, info: &TermInfo) -> Result<BlockPostingList> {
+        if let Some(list) = Self::decode_inline_postings(info)? {
+            return Ok(list);
+        }
+        Ok(self.postings.read(self.text_posting_extent(info)?).await?)
+    }
+
+    pub(crate) async fn probe_text_frequencies(
+        &self,
+        info: &TermInfo,
+        candidates: &[DocId],
+    ) -> Result<Option<Vec<Option<u32>>>> {
+        if info.external_info().is_none() {
+            return Ok(None);
+        }
+        let range = self.text_posting_extent(info)?;
+        Ok(self
+            .postings
+            .probe_frequencies(range, info.doc_freq(), candidates)
+            .await?)
+    }
+
+    fn decode_inline_postings(info: &TermInfo) -> Result<Option<BlockPostingList>> {
+        let Some((docs, tfs)) = info.decode_inline() else {
+            return Ok(None);
+        };
+        let mut list = crate::structures::PostingList::with_capacity(docs.len());
+        for (doc, tf) in docs.into_iter().zip(tfs) {
+            list.push(doc, tf);
+        }
+        Ok(Some(BlockPostingList::from_posting_list(&list)?))
+    }
+
+    fn text_posting_extent(&self, info: &TermInfo) -> Result<std::ops::Range<u64>> {
+        let (offset, len) = info.external_info().ok_or_else(|| {
             Error::Corruption("TermInfo has neither inline nor external data".to_string())
         })?;
-
-        let range = checked_file_range(
-            posting_offset,
-            posting_len,
-            self.postings.file().len(),
-            "posting",
-        )?;
-        let block_list = self.postings.read(range).await?;
-
-        Ok(Some(block_list))
+        checked_file_range(offset, len, self.postings.file().len(), "posting")
     }
 
     /// Get document by local doc_id (async - loads on demand).
@@ -4079,30 +4086,14 @@ impl SegmentReader {
             None => return Ok(None),
         };
 
-        // Check if posting list is inlined
-        if let Some((doc_ids, term_freqs)) = term_info.decode_inline() {
-            let mut posting_list = crate::structures::PostingList::with_capacity(doc_ids.len());
-            for (doc_id, tf) in doc_ids.into_iter().zip(term_freqs) {
-                posting_list.push(doc_id, tf);
-            }
-            let block_list = BlockPostingList::from_posting_list(&posting_list)?;
-            return Ok(Some(block_list));
+        self.read_text_postings_sync(&term_info).map(Some)
+    }
+
+    pub(crate) fn read_text_postings_sync(&self, info: &TermInfo) -> Result<BlockPostingList> {
+        if let Some(list) = Self::decode_inline_postings(info)? {
+            return Ok(list);
         }
-
-        // External posting list — sync range read
-        let (posting_offset, posting_len) = term_info.external_info().ok_or_else(|| {
-            Error::Corruption("TermInfo has neither inline nor external data".to_string())
-        })?;
-
-        let range = checked_file_range(
-            posting_offset,
-            posting_len,
-            self.postings.file().len(),
-            "posting",
-        )?;
-        let block_list = self.postings.read_sync(range)?;
-
-        Ok(Some(block_list))
+        Ok(self.postings.read_sync(self.text_posting_extent(info)?)?)
     }
 
     /// Synchronous position list lookup — requires Inline (mmap/RAM) file handles.
