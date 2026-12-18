@@ -20,8 +20,6 @@ use std::sync::Arc;
 use std::sync::{OnceLock, Weak};
 
 mod searcher;
-#[cfg(target_arch = "wasm32")]
-pub use searcher::PagedTextSearcher;
 pub use searcher::{DOCUMENT_READ_BATCH_SIZE, DocumentReadBatch, Searcher};
 
 #[cfg(any(feature = "native", feature = "wasm"))]

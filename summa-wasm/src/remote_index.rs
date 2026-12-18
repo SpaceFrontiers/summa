@@ -53,7 +53,7 @@ impl RemoteIndex {
     pub async fn load(&mut self) -> Result<(), JsValue> {
         // Create HTTP directory and wrap with slice caching
         let http_dir = HttpDirectory::new(&self.base_url);
-        let cached_dir = SliceCachingDirectory::new(http_dir, self.cache_size);
+        let cached_dir = SliceCachingDirectory::new(http_dir, self.cache_size).with_range_reads();
 
         // Try to load slice cache file to prefill the cache
         let cache_url = format!(
@@ -83,7 +83,7 @@ impl RemoteIndex {
     pub async fn load_with_idb_cache(&mut self) -> Result<(), JsValue> {
         // Create HTTP directory and wrap with slice caching
         let http_dir = HttpDirectory::new(&self.base_url);
-        let cached_dir = SliceCachingDirectory::new(http_dir, self.cache_size);
+        let cached_dir = SliceCachingDirectory::new(http_dir, self.cache_size).with_range_reads();
 
         // First, try to restore cache from IndexedDB (accumulated from previous sessions)
         let idb_key = cache_key(&self.base_url);

@@ -1,9 +1,17 @@
 # Paged document lengths in browser search
 
-A read-only client with one indexed plain text field can open each segment using the 40-byte header of its existing U16 document-length column. The reader checks the field, version, count and byte extent. A different encoding or a chunked field requires the ordinary reader. The writer still stores exact row statistics for maintenance. The read-only path never uses those columns.
+`RemoteIndex.load()` and `load_with_idb_cache()` automatically use byte ranges for BM25 document lengths on an immutable HTTP index. A plain text field with U16 lengths needs a 40-byte prefix at open. For multiple indexed text fields the upper bound is 12 bytes plus 28 bytes per field. The existing file parser checks the version, section kinds, offsets, uniqueness and file extent. Each paged column must match its schema field and segment document count.
 
-The paged reader owns its searcher privately. Only a query pass that reads every required scoring length can return results. A miss records the page and uses the maximum U16 length during that discarded pass to avoid raising the competitive threshold too early. Summa batches reads across segments, then repeats the same query with exact lengths. After repeated misses it prefetches remaining pages in the affected segment. Reads, retries and resident memory are bounded. A failed request or exhausted budget fails the query. There is no segment selection and no change to index bytes.
+The browser still reads the complete map for chunked fields, reordered document maps and byte norms. These layouts need additional validation. The HTTP searcher skips the writer's row statistics. Native writers and readers keep their existing format and checks. Local and whole-file callback directories keep their existing loading behavior.
 
-The index must be immutable for the lifetime of the reader. Compare result addresses, scores and stored documents with the ordinary reader. Measure open and query bytes separately. Common terms can touch every page and may cost more CPU than using the eager reader.
+## Exact scoring
 
-The reader batches consecutive 16 KiB pages into requests of at most 256 KiB and uses the shared eight-read scheduler. Each query admits up to eight scoring passes and 512 MiB of norm pages. Between queries it keeps at most 32 MiB of those pages when starting the next search. The HTTP slice cache and document store are separate. Failed reads leave completed pages reusable. A new query clears outstanding requests.
+A synchronous scorer can encounter a document length that has yet to arrive. It marks the page missing and uses the maximum U16 length for that pass. The searcher discards the entire pass, fetches the missing ranges, then repeats scoring across all segments with fresh thresholds and heaps. A pass with no missing lengths can return results. Pagination, structured queries, and each fusion branch go through the same scoring boundary before any document hydration or fusion.
+
+The searcher serializes scoring passes that share page state, including overlapping JavaScript calls. Independent segment reads within one pass can still overlap. Cancellation releases the lock and the next query clears outstanding misses. Rust WASM callers enabling `SliceCachingDirectory::with_range_reads` must use the async `Searcher` APIs. Synchronous traversal of a missing length outside the replay boundary is unsupported.
+
+## Resource limits
+
+The reader batches adjacent 16 KiB pages into requests of at most 256 KiB and uses the shared eight-read scheduler. After two retries it requests the remaining pages of any column still missing data. A branch gets at most eight scoring passes and 512 MiB of length pages. The next branch trims retained pages to 32 MiB before scoring. The HTTP slice cache and stored-document cache have separate budgets. Failed reads and exhausted budgets return errors.
+
+Common terms can touch every page and add CPU work on replay. Measure both load and query traffic, including warm repeats. Keep the URL immutable for the lifetime of its cached entries. Publish a new URL when replacing a generation.

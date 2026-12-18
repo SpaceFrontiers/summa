@@ -160,4 +160,4 @@ publishable package. For a browser UI, see [summa-web](../summa-web/README.md).
 
 ## Paged HTTP text search
 
-For an immutable index with a single plain indexed text field and U16 document lengths, use `new PagedRemoteIndex(baseUrl)`, then await `load()` and `search(query, limit)`. The HTTP server needs HEAD and byte ranges. Serialize calls on one instance. The [paged text design](../docs/paged-text-wasm.md) covers unsupported layouts, query retries and memory costs. Use `RemoteIndex` for structured queries, chunked fields and IndexedDB.
+`RemoteIndex` automatically fetches plain U16 text lengths on demand for both `load()` and `load_with_idb_cache()`. Use an immutable base URL with HEAD and byte-range support. Text, offset and structured queries use the same scoring path. Chunked fields, byte norms and reordered maps keep their complete map reader. See the [paging design](../docs/paged-text-wasm.md) for request sizes, retries and memory limits.

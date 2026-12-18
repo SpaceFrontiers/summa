@@ -3,10 +3,6 @@
 //! This module provides `Searcher` for read-only search access to indexes.
 //! It can be used standalone (for wasm/read-only) or via `IndexReader` (for native).
 
-#[cfg(target_arch = "wasm32")]
-mod paged;
-#[cfg(target_arch = "wasm32")]
-pub use paged::PagedTextSearcher;
 mod hydration;
 pub use hydration::{DOCUMENT_READ_BATCH_SIZE, DocumentReadBatch};
 
@@ -109,6 +105,9 @@ pub struct Searcher<D: Directory + 'static> {
     _snapshot: SegmentSnapshot,
     /// PhantomData for the directory generic
     _phantom: std::marker::PhantomData<D>,
+    /// The synchronous scorers of a remote query share a set of outstanding reads.
+    #[cfg(target_arch = "wasm32")]
+    norms: Option<crate::segment::chunk_map::pages::NormCache>,
     /// Loaded segment readers
     segments: Vec<Arc<SegmentReader>>,
     /// Schema
@@ -185,8 +184,6 @@ impl<D: Directory + 'static> Searcher<D> {
             Arc::new(TrainedVectorStructures::default()),
             term_cache_blocks,
             store_cache,
-            #[cfg(target_arch = "wasm32")]
-            None,
         )
         .await
     }
@@ -300,7 +297,6 @@ impl<D: Directory + 'static> Searcher<D> {
         trained_vectors: Arc<TrainedVectorStructures>,
         term_cache_blocks: usize,
         store_cache: Arc<crate::segment::SharedStoreCache>,
-        #[cfg(target_arch = "wasm32")] paged: Option<crate::Field>,
     ) -> Result<Self> {
         let deletions = match super::IndexMetadata::load(directory.as_ref()).await {
             Ok(metadata) => {
@@ -333,8 +329,6 @@ impl<D: Directory + 'static> Searcher<D> {
             &[],
             &deletions,
             super::DEFAULT_SEGMENT_OPEN_CONCURRENCY,
-            #[cfg(target_arch = "wasm32")]
-            paged,
         )
         .await?;
 
@@ -356,6 +350,8 @@ impl<D: Directory + 'static> Searcher<D> {
             #[cfg(feature = "native")]
             _snapshot,
             _phantom: std::marker::PhantomData,
+            #[cfg(target_arch = "wasm32")]
+            norms: crate::segment::chunk_map::pages::NormCache::new(&segments),
             segments,
             schema,
             default_fields,
@@ -386,7 +382,6 @@ impl<D: Directory + 'static> Searcher<D> {
         existing_segments: &[Arc<SegmentReader>],
         deletions: &std::collections::HashMap<String, (u32, crate::segment::DeletionMeta)>,
         open_concurrency: usize,
-        #[cfg(target_arch = "wasm32")] paged: Option<crate::Field>,
     ) -> Result<(
         Vec<Arc<SegmentReader>>,
         Vec<crate::Field>,
@@ -404,8 +399,6 @@ impl<D: Directory + 'static> Searcher<D> {
             existing_segments,
             deletions,
             open_concurrency,
-            #[cfg(target_arch = "wasm32")]
-            paged,
         )
         .await?;
         let default_fields = Self::build_default_fields(schema);
@@ -433,7 +426,6 @@ impl<D: Directory + 'static> Searcher<D> {
         cache_directory_namespace: usize,
         store_cache: Arc<crate::segment::SharedStoreCache>,
         trained_vectors: Arc<TrainedVectorStructures>,
-        #[cfg(target_arch = "wasm32")] paged: Option<crate::Field>,
     ) -> Result<Arc<SegmentReader>> {
         let mut reader = match existing {
             Some(existing) => {
@@ -450,7 +442,7 @@ impl<D: Directory + 'static> Searcher<D> {
                     cache_directory_namespace,
                     store_cache,
                     #[cfg(target_arch = "wasm32")]
-                    paged,
+                    directory.prefers_range_reads(),
                 )
                 .await
                 .map_err(|error| {
@@ -488,7 +480,6 @@ impl<D: Directory + 'static> Searcher<D> {
         existing_segments: &[Arc<SegmentReader>],
         deletions: &std::collections::HashMap<String, (u32, crate::segment::DeletionMeta)>,
         open_concurrency: usize,
-        #[cfg(target_arch = "wasm32")] paged: Option<crate::Field>,
     ) -> Result<Vec<Arc<SegmentReader>>> {
         // Build lookup from existing segment readers for reuse
         let existing_map: FxHashMap<u128, Arc<SegmentReader>> = existing_segments
@@ -562,8 +553,6 @@ impl<D: Directory + 'static> Searcher<D> {
                     cache_directory_namespace,
                     Arc::clone(&store_cache),
                     Arc::clone(trained_vectors),
-                    #[cfg(target_arch = "wasm32")]
-                    paged,
                 );
                 // Opening parses and validates segment structures on the CPU.
                 // Polled inside this one stream task, every open shared a single
@@ -1373,6 +1362,24 @@ impl<D: Directory + 'static> Searcher<D> {
                 deadline,
                 text_stats,
             );
+        }
+
+        // Each replay rebuilds the global threshold, heaps and per-segment
+        // scorers. Fusion and diagnostic branches enter here independently.
+        #[cfg(target_arch = "wasm32")]
+        if let Some(norms) = &self.norms {
+            return norms
+                .score(|| {
+                    self.search_internal_async_budgeted(
+                        query,
+                        fetch_limit,
+                        offset,
+                        collect_positions,
+                        deadline,
+                        text_stats.clone(),
+                    )
+                })
+                .await;
         }
 
         self.run_search_cpu(self.search_internal_async_budgeted(

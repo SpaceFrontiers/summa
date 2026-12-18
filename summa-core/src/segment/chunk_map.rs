@@ -514,6 +514,10 @@ impl DocLengths {
 
     /// Average length over documents that have the field (1.0 when none).
     pub fn avg_len(&self) -> f32 {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = &self.remote {
+            return remote.avg_len;
+        }
         let with_value = self
             .lengths
             .as_slice()
@@ -786,6 +790,22 @@ impl ChunkMap {
 
 /// Parse a `.chunks` file into per-field chunk maps and length columns.
 pub fn read_chunk_maps(bytes: OwnedBytes) -> io::Result<ChunkMapFile> {
+    let len = bytes.len();
+    read_sections(
+        bytes,
+        len,
+        #[cfg(target_arch = "wasm32")]
+        None,
+    )
+}
+
+// The eager and HTTP readers validate the same table and exact file extents.
+// A lazy handle supplies the column bytes omitted from the in-memory prefix.
+fn read_sections(
+    bytes: OwnedBytes,
+    file_len: usize,
+    #[cfg(target_arch = "wasm32")] remote: Option<&pages::RemoteColumns<'_>>,
+) -> io::Result<ChunkMapFile> {
     let data = bytes.as_slice();
     if data.len() < HEADER_SIZE {
         return Err(io::Error::new(
@@ -856,13 +876,23 @@ pub fn read_chunk_maps(bytes: OwnedBytes) -> io::Result<ChunkMapFile> {
         let end = offset
             .checked_add(n.checked_mul(bytes_per_entry).ok_or_else(overflow)?)
             .ok_or_else(overflow)?;
-        if end > data.len() {
+        if end > file_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("chunk map section of field {field_id} exceeds file length"),
             ));
         }
         expected_offset = end;
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = remote {
+            if kind != KIND_DOC_LENGTHS {
+                // Byte norms and document maps require full validation.
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            let lengths = remote.column(field_id, count, total_tokens, offset..end)?;
+            file.doc_lengths.insert(field_id, lengths);
+            continue;
+        }
         match kind {
             KIND_CHUNK_MAP | KIND_ADDRESSED_CHUNK_MAP | KIND_DOCUMENT_MAP => {
                 let doc_ids = bytes.slice(offset..offset + n * 4);
@@ -964,7 +994,7 @@ pub fn read_chunk_maps(bytes: OwnedBytes) -> io::Result<ChunkMapFile> {
             }
         }
     }
-    if expected_offset != data.len() {
+    if expected_offset != file_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "trailing chunk map data",

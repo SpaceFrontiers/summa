@@ -2031,7 +2031,7 @@ impl SegmentReader {
             dir as *const D as usize,
             Arc::new(super::SharedStoreCache::new(0)),
             #[cfg(target_arch = "wasm32")]
-            None,
+            false,
         )
         .await
     }
@@ -2046,7 +2046,7 @@ impl SegmentReader {
         term_cache: TermCachePolicy,
         cache_directory_namespace: usize,
         store_cache: Arc<super::SharedStoreCache>,
-        #[cfg(target_arch = "wasm32")] paged: Option<crate::Field>,
+        #[cfg(target_arch = "wasm32")] remote: bool,
     ) -> Result<Self> {
         let files = SegmentFiles::new(segment_id.0);
 
@@ -2124,19 +2124,15 @@ impl SegmentReader {
         // Load chunk maps of chunked text fields and per-document field
         // lengths (norms) from the .chunks file
         #[cfg(not(target_arch = "wasm32"))]
-        let paged: Option<crate::Field> = None;
-        let chunk_file = match paged {
+        let remote = false;
+        let chunk_file = loader::load_chunk_maps_file(
+            dir,
+            &files,
+            &schema,
             #[cfg(target_arch = "wasm32")]
-            Some(field) => {
-                super::chunk_map::pages::open(
-                    dir.open_lazy(&files.chunks).await?,
-                    meta.num_docs,
-                    field.0,
-                )
-                .await?
-            }
-            _ => loader::load_chunk_maps_file(dir, &files, &schema).await?,
-        };
+            remote.then_some(&meta),
+        )
+        .await?;
         let chunk_maps = chunk_file.chunk_maps;
         let doc_lengths = chunk_file.doc_lengths;
         for (&field, map) in &chunk_maps {
@@ -2210,8 +2206,8 @@ impl SegmentReader {
             log::debug!("{}", parts.join(", "));
         }
 
-        // Only the read-only paged searcher can omit maintenance columns.
-        let row_stats = if paged.is_some() {
+        // Immutable HTTP queries never update or merge the index.
+        let row_stats = if remote {
             FxHashMap::default()
         } else {
             let row_stats = match dir.open_read(&files.row_stats).await {
