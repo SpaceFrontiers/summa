@@ -77,7 +77,7 @@ async fn main() -> anyhow::Result<()> {
 
 async fn run(args: RunArgs) -> anyhow::Result<()> {
     // kube's rustls-tls needs a process-level crypto provider.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     metrics_exporter_prometheus::PrometheusBuilder::new()
         .with_http_listener(args.metrics_addr)
         .install()
