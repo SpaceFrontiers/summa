@@ -29,7 +29,7 @@ kube = { version = "5.2", default-features = false, features = ["client", "runti
 log = "0.4"
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 schemars = "1.2"
 serde = { workspace = true }
 serde_json = { workspace = true }

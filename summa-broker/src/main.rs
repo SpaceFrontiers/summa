@@ -426,7 +426,7 @@ async fn async_main(args: Args) -> Result<()> {
             };
             // kube's rustls-tls requires a process-level crypto provider;
             // installing twice is fine (subsequent installs error, ignored).
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let shutdown = shutdown_rx.clone();
             let fail_shutdown = shutdown_tx.clone();
             // Fail loud: a broker with no discovery routes nothing. The
