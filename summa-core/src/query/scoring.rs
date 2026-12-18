@@ -169,7 +169,7 @@ impl ScoreCollector {
     /// Screen eight scores together, then use the canonical heap admission.
     /// A stale threshold only admits extra candidates. Equal and unordered
     /// scores still reach the total-order comparison, including seeded heaps.
-    fn insert_text_run(&mut self, docs: &[DocId], scores: &[f32]) {
+    pub(super) fn insert_text_run(&mut self, docs: &[DocId], scores: &[f32]) {
         self.insert_text_run_with_mapping(docs, scores, |doc| doc);
     }
 
@@ -303,6 +303,17 @@ impl ScoreCollector {
             self.heap.pop();
         }
         self.update_threshold();
+    }
+
+    pub(super) fn into_scored_docs(self) -> Vec<ScoredDoc> {
+        self.into_sorted_results()
+            .into_iter()
+            .map(|(doc_id, score, ordinal)| ScoredDoc {
+                doc_id,
+                score,
+                ordinal,
+            })
+            .collect()
     }
 
     /// Convert to sorted top-k results (descending by score).
@@ -741,6 +752,23 @@ impl Drop for TermCursor<'_> {
     }
 }
 
+pub(super) fn conservative_threshold(threshold: f32, terms: usize) -> f32 {
+    threshold - threshold.abs() * (4.0 * terms as f32 * f32::EPSILON) - 1e-6
+}
+
+pub(super) fn text_normalization(
+    lengths: Option<LengthSource<'_>>,
+    params: super::Bm25Params,
+    avg_len: f32,
+) -> Option<Box<super::bm25::NormTable>> {
+    match lengths {
+        Some(LengthSource::Docs(lengths)) if lengths.is_quantized() => {
+            Some(Box::new(super::bm25::NormTable::new(params, avg_len)))
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn score_text_run(
     params: super::Bm25Params,
@@ -972,12 +1000,7 @@ impl<'a> TermCursor<'a> {
                 ),
                 avg_len: safe_avg,
                 params,
-                normalization: match lengths {
-                    Some(LengthSource::Docs(lengths)) if lengths.is_quantized() => {
-                        Some(Box::new(super::bm25::NormTable::new(params, safe_avg)))
-                    }
-                    _ => None,
-                },
+                normalization: text_normalization(lengths, params, safe_avg),
                 deferred_tf: None,
             },
         }
@@ -2469,7 +2492,7 @@ impl<'a> MaxScoreExecutor<'a> {
     /// scores exceed a few units.
     fn pruning_threshold(&self) -> f32 {
         let threshold = self.collector.threshold() * self.inv_heap_factor;
-        threshold - threshold.abs() * (4.0 * self.cursors.len() as f32 * f32::EPSILON) - 1e-6
+        conservative_threshold(threshold, self.cursors.len())
     }
 
     pub(crate) fn with_document_map(
@@ -2545,6 +2568,12 @@ impl<'a> MaxScoreExecutor<'a> {
     /// windows, the single ratio-bounded text cursor, text windows, or the
     /// document-at-a-time loop for sparse cursors.
     fn dispatch_sync(&mut self) -> crate::Result<Vec<ScoredDoc>> {
+        log::debug!(
+            "MaxScoreExecutor: field={} terms={} required_all={}",
+            self.metric_field,
+            self.cursors.len(),
+            self.all_required
+        );
         if self.all_required {
             self.execute_conjunction()
         } else if self.required_mask != 0 {
@@ -2580,16 +2609,7 @@ impl<'a> MaxScoreExecutor<'a> {
 
     /// Drain the collector into results sorted by score (every path).
     fn finish(&mut self) -> Vec<ScoredDoc> {
-        let collector = std::mem::replace(&mut self.collector, ScoreCollector::new(0));
-        collector
-            .into_sorted_results()
-            .into_iter()
-            .map(|(doc_id, score, ordinal)| ScoredDoc {
-                doc_id,
-                score,
-                ordinal,
-            })
-            .collect()
+        std::mem::replace(&mut self.collector, ScoreCollector::new(0)).into_scored_docs()
     }
 
     /// The document-at-a-time loop on any cursors (the reference the

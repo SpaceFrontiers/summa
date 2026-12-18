@@ -77,12 +77,14 @@ mod prefix;
 mod proximity;
 mod range;
 mod regex;
+mod remote_maxscore;
 mod required_text;
 mod reranker;
 mod scoring;
 #[cfg(test)]
 mod scoring_tests;
 pub(crate) mod seismic;
+mod selective_and;
 mod term;
 mod term_pattern;
 mod term_union;

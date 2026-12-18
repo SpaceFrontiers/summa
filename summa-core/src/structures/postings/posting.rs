@@ -14,6 +14,7 @@
 mod groups;
 mod impacts;
 mod reader;
+mod selective;
 mod validation;
 use groups::GroupWords;
 use impacts::{ImpactBuilder, ImpactTable};
@@ -2163,14 +2164,12 @@ impl BlockPostingList {
             let (first, last, offset, _) = self.read_l0_entry(block_idx);
             let header = self.block_header(block_idx);
             let payload = self.block_payload(block_idx);
-            let state = self.decode_block_doc_ids_unchecked(
-                offset as usize,
-                block_idx,
-                last,
-                header,
-                payload,
-                doc_ids,
-            )?;
+            let tf_start = Self::decode_doc_payload(last, header, payload, doc_ids)?;
+            let state = if self.compact_headers {
+                (block_idx, tf_start, doc_ids.len())
+            } else {
+                (offset as usize, tf_start + 8, doc_ids.len())
+            };
             if self.verify_content {
                 // Header 8 denotes Rounded with 8-bit raw gaps (no codec tag).
                 let byte_gaps = (header[6] == 8).then(|| &payload[..doc_ids.len() - 1]);
@@ -2220,21 +2219,16 @@ impl BlockPostingList {
         decoded
     }
 
-    fn decode_block_doc_ids_unchecked(
-        &self,
-        pos: usize,
-        block_idx: usize,
+    fn decode_doc_payload(
         last: DocId,
         header: [u8; 8],
         payload: &[u8],
         doc_ids: &mut Vec<u32>,
-    ) -> io::Result<(usize, usize, usize)> {
+    ) -> io::Result<usize> {
         let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidData, message);
         let count = u16::from_le_bytes(header[..2].try_into().unwrap()) as usize;
         let first_doc = u32::from_le_bytes(header[2..6].try_into().unwrap());
         let (codec, doc_width) = PostingCodec::from_header_byte(header[6])?;
-        let header_len = if self.compact_headers { 0 } else { 8 };
-        let state = if self.compact_headers { block_idx } else { pos };
         if count == 0 || count > BLOCK_SIZE {
             return Err(invalid("invalid posting block count"));
         }
@@ -2258,7 +2252,7 @@ impl BlockPostingList {
             if population != count {
                 return Err(invalid("bitmap population disagrees with the block count"));
             }
-            return Ok((state, header_len + bytes, count));
+            return Ok(bytes);
         }
         if codec == PostingCodec::Simd4x {
             let values = if count == BLOCK_SIZE {
@@ -2268,7 +2262,7 @@ impl BlockPostingList {
             };
             let bytes = bitpacking4x::encoded_len(values, doc_width);
             bitpacking4x::decode_docs(&payload[..bytes], doc_width, first_doc, doc_ids);
-            return Ok((state, header_len + bytes, count));
+            return Ok(bytes);
         }
         let deltas_bytes = if count > 1 {
             match codec {
@@ -2283,7 +2277,7 @@ impl BlockPostingList {
                         first_doc,
                         count,
                     );
-                    return Ok((state, header_len + bytes, count));
+                    return Ok(bytes);
                 }
                 PostingCodec::Packed => {
                     let bytes = packed_bytes(count - 1, doc_width);
@@ -2304,8 +2298,7 @@ impl BlockPostingList {
             doc_ids[i] = doc_ids[i].wrapping_add(doc_ids[i - 1]);
         }
 
-        let tfs_start = header_len + deltas_bytes;
-        Ok((state, tfs_start, count))
+        Ok(deltas_bytes)
     }
 
     /// Decode TFs from a previously loaded block (deferred decode).
@@ -2324,7 +2317,6 @@ impl BlockPostingList {
 
     /// Shared frequency decoder for vector and fixed-block consumers.
     fn decode_block_tfs_slice(&self, block_offset: usize, tf_start: usize, tfs: &mut [u32]) {
-        let count = tfs.len();
         let (header, block_data) = if self.compact_headers {
             (
                 self.block_header(block_offset),
@@ -2338,9 +2330,13 @@ impl BlockPostingList {
                 &self.stream[block_offset..],
             )
         };
+        Self::decode_tf_payload(header, &block_data[tf_start..], tfs);
+    }
+
+    fn decode_tf_payload(header: [u8; 8], payload: &[u8], tfs: &mut [u32]) {
+        let count = tfs.len();
         let (codec, _) = PostingCodec::from_header_byte(header[6]).expect("admitted posting codec");
         let tf_bits = header[7];
-        let payload = &block_data[tf_start..];
         crate::observe::search_work!(
             tf_blocks += 1,
             tf_values += count,

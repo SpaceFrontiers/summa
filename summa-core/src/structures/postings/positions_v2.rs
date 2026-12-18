@@ -42,6 +42,7 @@
 #[cfg(feature = "native")]
 mod compact;
 mod directory;
+mod selective;
 #[cfg(feature = "native")]
 pub(crate) use compact::PositionRangeSource;
 
@@ -299,6 +300,7 @@ impl<W: Write> PositionStreamEncoder<W> {
 /// Zero-copy reader of one term's position stream.
 #[derive(Debug, Clone)]
 pub struct PositionStream {
+    selected: Option<std::sync::Arc<selective::Selected>>,
     bytes: OwnedBytes,
     num_blocks: usize,
     index_start: usize,
@@ -355,6 +357,7 @@ impl PositionStream {
             || Self::entry_for(&bytes, index_start, num_blocks, num_blocks - 1).1
                 == (num_blocks as u64 - 1) * POSITION_STREAM_BLOCK as u64;
         Self {
+            selected: None,
             compact: directory::is_compact(&bytes),
             bytes,
             num_blocks,
@@ -444,15 +447,19 @@ impl PositionStream {
             return None;
         }
         let (start, value_start) = self.entry(idx);
+        let payload_len = self
+            .selected
+            .as_ref()
+            .map_or(self.index_start, |s| s.payload_len);
         let end = if self.compact {
             let tag = directory::tag(&self.bytes[self.index_start..], self.num_blocks, idx);
             start + directory::parts(tag).ok()?.3
         } else if idx + 1 < self.num_blocks {
             self.entry(idx + 1).0
         } else {
-            self.index_start
+            payload_len
         };
-        (start <= end && end <= self.index_start).then_some((start, end, value_start))
+        (start <= end && end <= payload_len).then_some((start, end, value_start))
     }
 
     fn block_count(raw: &[u8]) -> Option<usize> {
@@ -525,7 +532,8 @@ impl PositionStream {
         let Some((start, end, _)) = self.block_range(idx) else {
             return false;
         };
-        self.decode_payload(idx, &self.bytes.as_slice()[start..end], out)
+        self.payload(start, end)
+            .is_some_and(|raw| self.decode_payload(idx, raw, out))
     }
 
     fn decode_payload(&self, idx: usize, raw: &[u8], out: &mut Vec<u32>) -> bool {
@@ -680,11 +688,9 @@ impl PositionStream {
                 // Also validates adjacency when one document spans copied
                 // short blocks. A failed replacement cannot retain a stale range.
                 if value_start.checked_add(in_block as u64) != Some(next_cursor)
-                    || !self.decode_payload(
-                        idx,
-                        &self.bytes.as_slice()[start..end],
-                        &mut cache.values,
-                    )
+                    || !self
+                        .payload(start, end)
+                        .is_some_and(|raw| self.decode_payload(idx, raw, &mut cache.values))
                 {
                     return false;
                 }

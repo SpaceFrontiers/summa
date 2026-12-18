@@ -1,5 +1,7 @@
 //! Range validation and scheduling for immutable mapped and lazy files.
+mod range_cost;
 use super::OwnedBytes;
+use range_cost::RangeCost;
 use std::{io, ops::Range, sync::Arc};
 
 /// Callback type for nonempty lazy range reads. Return exactly the requested
@@ -48,6 +50,7 @@ enum FileHandleInner {
         len: u64,
         /// Index name for the `summa_directory_read_*` metric labels.
         label: Arc<str>,
+        cost: Arc<parking_lot::Mutex<RangeCost>>,
     },
 }
 
@@ -150,6 +153,7 @@ impl FileHandle {
                 offset: 0,
                 len,
                 label,
+                cost: Default::default(),
             },
         }
     }
@@ -209,6 +213,7 @@ impl FileHandle {
                 offset,
                 len,
                 label,
+                cost,
             } => {
                 let new_offset = offset + range.start;
                 let new_len = range.end - range.start;
@@ -226,6 +231,7 @@ impl FileHandle {
                         offset: new_offset,
                         len: new_len,
                         label: Arc::clone(label),
+                        cost: Arc::clone(cost),
                     },
                 }
             }
@@ -251,11 +257,20 @@ impl FileHandle {
 
     /// Async range read — works for both Inline and Lazy.
     pub async fn read_bytes_range(&self, range: Range<u64>) -> io::Result<OwnedBytes> {
-        if let FileHandleInner::Lazy { label, .. } = &self.inner {
+        if let FileHandleInner::Lazy { label, cost, .. } = &self.inner {
+            #[cfg(feature = "http")]
+            let started = instant::Instant::now();
+            #[cfg(not(feature = "http"))]
+            let started = crate::observe::WallTimer::start();
             let timer = crate::observe::Timer::start();
             let result = self.read_bytes_range_unmetered(range).await;
             if let Ok(bytes) = &result {
                 crate::observe::directory_read(label, "lazy_range", timer.secs(), bytes.len());
+                #[cfg(feature = "http")]
+                let elapsed = started.elapsed().as_secs_f64();
+                #[cfg(not(feature = "http"))]
+                let elapsed = started.secs();
+                cost.lock().observe(bytes.len(), elapsed);
             }
             result
         } else {
