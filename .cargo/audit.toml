@@ -10,5 +10,7 @@ ignore = [
     "RUSTSEC-2026-0368", # zip 0.6.6: symlink targets on extraction
     "RUSTSEC-2026-0369", # zip 0.6.6: Unix permissions on extraction
     "RUSTSEC-2026-0429", # zip 0.6.6: extract aborts on a large symlink entry
+    "RUSTSEC-2026-0545", # zip 0.6.6: missing AES authentication on short entries
+    "RUSTSEC-2026-0548", # zip 0.6.6: inconsistent names during stream extraction
     "RUSTSEC-2026-0403", # zstd-safe 5.0.2 (via zip 0.6.6): legacy streaming decompression
 ]

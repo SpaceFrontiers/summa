@@ -60,7 +60,7 @@ tower-http = { version = "0.7", optional = true, default-features = false, featu
 # `version` is the crates.io fallback Cargo uses when packaging this crate.
 object_store = { version = "0.14", git = "https://github.com/apache/arrow-rs-object-store.git", rev = "c7316d29face118e7409eead0cda098f38589428", default-features = false, features = ["aws", "gcp", "http"], optional = true }
 tokio = { version = "1", default-features = false, features = ["fs", "macros", "net", "rt", "rt-multi-thread", "signal", "sync"], optional = true }
-url = { version = "2", optional = true }
+url = { version = "2.5.9", optional = true }
 dirs = { version = "7", optional = true }
 
 [features]

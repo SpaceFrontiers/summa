@@ -153,6 +153,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify audit exceptions are absent from all builds
+        run: |
+          cargo tree --locked --workspace --all-features --target all --prefix none > "$RUNNER_TEMP/summa-tree"
+          if grep -E '^(zip v0\.6\.|zstd-safe v5\.)' "$RUNNER_TEMP/summa-tree"; then
+            echo "A dependency covered by .cargo/audit.toml is now reachable. Review the exceptions."
+            exit 1
+          fi
+
       - name: Install cargo-audit
         run: cargo install cargo-audit
 

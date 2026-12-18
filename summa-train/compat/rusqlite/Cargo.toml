@@ -1,0 +1,11 @@
+[package]
+name = "rusqlite"
+version = "0.40.2+summa"
+edition = "2024"
+publish = false
+
+[features]
+bundled = ["rusqlite/bundled"]
+
+[dependencies]
+rusqlite = "0.41"

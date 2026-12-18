@@ -47,7 +47,7 @@ serde = { version = "1.0", features = ["derive"] }
 # Checkpoint JSON carries exact f32/f64 trainer state. The default fast parser
 # may round a serialized float by one ULP, changing content-addressed resume
 # artifacts after a load/save cycle.
-serde_json = { version = "1.0", features = ["float_roundtrip"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 sonic-rs = "0.5"
 byteorder = "1.5"
 bincode = "2.0"
@@ -124,3 +124,8 @@ lasso = { version = "0.7", features = ["multi-threaded"] }
 hashbrown = "0.17"
 memmap2 = "0.9"
 uuid = { version = "1.19", features = ["v4"] }
+
+# The pinned CubeCL requests rusqlite 0.40, which bundles vulnerable SQLite.
+# Remove this adapter once CubeCL accepts rusqlite 0.41 or newer (RUSTSEC-2026-0459).
+[patch.crates-io]
+rusqlite = { path = "summa-train/compat/rusqlite" }
