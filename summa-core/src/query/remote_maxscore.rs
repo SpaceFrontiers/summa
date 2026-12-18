@@ -104,7 +104,9 @@ pub(super) async fn plan(
             let threshold = super::scoring::conservative_threshold(last.score, infos.len());
             // A block may contain a winner either because it intersects a
             // short list, or because it can win without any other term.
-            let competitive = |tf, len| bounds.pair(tf, len) >= threshold;
+            let has_lengths = reader.doc_lengths(field).is_some();
+            let competitive =
+                |tf, len| bounds.pair(tf, if has_lengths { len } else { 0 }) >= threshold;
             if threshold.is_finite()
                 && threshold > 0.0
                 && let Some(rows) = reader

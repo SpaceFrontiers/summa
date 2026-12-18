@@ -293,3 +293,43 @@ pub(super) async fn probe(
     }
     Ok(Some(frequencies))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    #[tokio::test]
+    async fn independent_competitive_block_survives_without_a_short_list_match() {
+        let mut list = crate::structures::PostingList::new();
+        let special = 128 * 100;
+        for doc in 0..50_000 {
+            list.push(doc, if doc == special { 7 } else { 1 });
+        }
+        let mut bytes = Vec::new();
+        BlockPostingList::from_posting_list(&list)
+            .unwrap()
+            .serialize(&mut bytes)
+            .unwrap();
+        let file = FileHandle::lazy(
+            bytes.len() as u64,
+            Arc::new(move |range| {
+                let bytes = bytes[range.start as usize..range.end as usize].to_vec();
+                Box::pin(async move { Ok(OwnedBytes::new(bytes)) })
+            }),
+        );
+        let rows = probe(
+            &file,
+            50_000,
+            &[3, 20_000],
+            Some(&|tf, _| tf >= 7),
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(rows.len(), 2 + BLOCK_SIZE);
+        assert_eq!(rows[0], (3, 1));
+        assert_eq!(rows[1], (special, 7));
+        assert_eq!(rows.last(), Some(&(20_000, 1)));
+    }
+}

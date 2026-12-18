@@ -78,7 +78,7 @@ impl Directory for LazyPostings {
 
 fn and(field: Field, terms: &[&str]) -> BooleanQuery {
     terms.iter().fold(BooleanQuery::new(), |query, term| {
-        query.must(TermQuery::text(field, *term))
+        query.must(TermQuery::text(field, term))
     })
 }
 
@@ -282,7 +282,7 @@ async fn ranked_union_and_phrase_keep_full_scores_with_sparse_io() {
         &["unique", "common"],
     ] {
         let query = tokens.iter().fold(BooleanQuery::new(), |q, t| {
-            q.should(TermQuery::text(text, *t))
+            q.should(TermQuery::text(text, t))
         });
         let expected = local
             .search_with_offset_and_count_sync(&query, 10, 0)
