@@ -2030,6 +2030,8 @@ impl SegmentReader {
             },
             dir as *const D as usize,
             Arc::new(super::SharedStoreCache::new(0)),
+            #[cfg(target_arch = "wasm32")]
+            false,
         )
         .await
     }
@@ -2044,6 +2046,7 @@ impl SegmentReader {
         term_cache: TermCachePolicy,
         cache_directory_namespace: usize,
         store_cache: Arc<super::SharedStoreCache>,
+        #[cfg(target_arch = "wasm32")] remote: bool,
     ) -> Result<Self> {
         let files = SegmentFiles::new(segment_id.0);
 
@@ -2120,7 +2123,16 @@ impl SegmentReader {
 
         // Load chunk maps of chunked text fields and per-document field
         // lengths (norms) from the .chunks file
-        let chunk_file = loader::load_chunk_maps_file(dir, &files, &schema).await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let remote = false;
+        let chunk_file = loader::load_chunk_maps_file(
+            dir,
+            &files,
+            &schema,
+            #[cfg(target_arch = "wasm32")]
+            remote.then_some(&meta),
+        )
+        .await?;
         let chunk_maps = chunk_file.chunk_maps;
         let doc_lengths = chunk_file.doc_lengths;
         for (&field, map) in &chunk_maps {
@@ -2194,31 +2206,37 @@ impl SegmentReader {
             log::debug!("{}", parts.join(", "));
         }
 
-        let row_stats = match dir.open_read(&files.row_stats).await {
-            Ok(handle) => loader::load_columns(handle).await?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => FxHashMap::default(),
-            Err(error) => return Err(error.into()),
+        // Immutable HTTP queries never update or merge the index.
+        let row_stats = if remote {
+            FxHashMap::default()
+        } else {
+            let row_stats = match dir.open_read(&files.row_stats).await {
+                Ok(handle) => loader::load_columns(handle).await?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => FxHashMap::default(),
+                Err(error) => return Err(error.into()),
+            };
+            for (field, entry) in schema.fields() {
+                if meta.num_docs > 0
+                    && ((entry.indexed && entry.field_type == crate::dsl::FieldType::Text)
+                        || entry.field_type == crate::dsl::FieldType::SparseVector)
+                    && !row_stats.contains_key(&field.0)
+                {
+                    return Err(Error::Corruption(format!(
+                        "field '{}' lacks row statistics; rebuild the index",
+                        entry.name
+                    )));
+                }
+            }
+            for column in row_stats.values() {
+                if column.num_docs != meta.num_docs
+                    || column.multi
+                    || column.column_type != crate::structures::fast_field::FastFieldColumnType::U64
+                {
+                    return Err(Error::Corruption("invalid row statistics column".into()));
+                }
+            }
+            row_stats
         };
-        for (field, entry) in schema.fields() {
-            if meta.num_docs > 0
-                && ((entry.indexed && entry.field_type == crate::dsl::FieldType::Text)
-                    || entry.field_type == crate::dsl::FieldType::SparseVector)
-                && !row_stats.contains_key(&field.0)
-            {
-                return Err(Error::Corruption(format!(
-                    "field '{}' lacks row statistics; rebuild the index",
-                    entry.name
-                )));
-            }
-        }
-        for column in row_stats.values() {
-            if column.num_docs != meta.num_docs
-                || column.multi
-                || column.column_type != crate::structures::fast_field::FastFieldColumnType::U64
-            {
-                return Err(Error::Corruption("invalid row statistics column".into()));
-            }
-        }
         #[allow(unused_mut)]
         let mut reader = Self {
             row_stats: Arc::new(row_stats),

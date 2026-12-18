@@ -660,6 +660,8 @@ pub struct SliceCachingDirectory<D: Directory> {
     shared: Arc<SliceCacheShared>,
     /// Cached file sizes (avoids HEAD requests on lazy open)
     file_sizes: Arc<RwLock<HashMap<PathBuf, u64>>>,
+    #[cfg(target_arch = "wasm32")]
+    range_reads: bool,
 }
 
 impl<D: Directory> SliceCachingDirectory<D> {
@@ -669,7 +671,17 @@ impl<D: Directory> SliceCachingDirectory<D> {
             inner: Arc::new(inner),
             shared: Arc::new(SliceCacheShared::new(max_bytes)),
             file_sizes: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(target_arch = "wasm32")]
+            range_reads: false,
         }
+    }
+
+    /// Use range reads for immutable browser searches. Scoring must go through
+    /// Searcher so it can await missing pages before returning any results.
+    #[cfg(target_arch = "wasm32")]
+    pub fn with_range_reads(mut self) -> Self {
+        self.range_reads = true;
+        self
     }
 
     /// Get a reference to the inner directory
@@ -1057,6 +1069,11 @@ impl<D: Directory> Directory for SliceCachingDirectory<D> {
 
     fn local_path(&self, path: &Path) -> Option<PathBuf> {
         self.inner.local_path(path)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn prefers_range_reads(&self) -> bool {
+        self.range_reads
     }
 
     fn set_index_label(&self, label: &str) {

@@ -35,6 +35,9 @@ use rustc_hash::FxHashMap;
 use crate::DocId;
 use crate::directories::OwnedBytes;
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod pages;
+
 const MAGIC: u32 = 0x4B4E_4843; // "CHNK"
 const VERSION: u32 = 5;
 const DOCUMENT_VERSION: u32 = 4;
@@ -475,6 +478,8 @@ fn gather_lengths<const STRICT: bool>(bytes: &[u8], ids: &[u32], out: &mut [u32]
 /// mapped `.chunks` file.
 #[derive(Debug, Clone)]
 pub struct DocLengths {
+    #[cfg(target_arch = "wasm32")]
+    remote: Option<std::rc::Rc<pages::Pages>>,
     quantized: bool,
     lengths: OwnedBytes,
     num_docs: u32,
@@ -490,6 +495,8 @@ impl DocLengths {
             bytes.extend_from_slice(&len.to_le_bytes());
         }
         Self {
+            #[cfg(target_arch = "wasm32")]
+            remote: None,
             quantized: false,
             lengths: OwnedBytes::new(bytes),
             num_docs: lengths.len() as u32,
@@ -507,6 +514,10 @@ impl DocLengths {
 
     /// Average length over documents that have the field (1.0 when none).
     pub fn avg_len(&self) -> f32 {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = &self.remote {
+            return remote.avg_len;
+        }
         let with_value = self
             .lengths
             .as_slice()
@@ -525,6 +536,14 @@ impl DocLengths {
     /// representative. Token totals retain the original unsaturated counts.
     #[inline]
     pub fn length(&self, doc_id: DocId) -> u32 {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = &self.remote {
+            return if doc_id < self.num_docs {
+                remote.length(doc_id)
+            } else {
+                0
+            };
+        }
         if self.quantized {
             return super::norms::decode(self.norm_code(doc_id));
         }
@@ -538,6 +557,17 @@ impl DocLengths {
     }
 
     pub(crate) fn gather_lengths(&self, ids: &[u32], out: &mut [u32]) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = &self.remote {
+            for (&id, value) in ids.iter().zip(out) {
+                *value = if id < self.num_docs {
+                    remote.length(id)
+                } else {
+                    0
+                };
+            }
+            return;
+        }
         if self.quantized {
             for (&id, value) in ids.iter().zip(out) {
                 *value = self.length(id);
@@ -760,6 +790,22 @@ impl ChunkMap {
 
 /// Parse a `.chunks` file into per-field chunk maps and length columns.
 pub fn read_chunk_maps(bytes: OwnedBytes) -> io::Result<ChunkMapFile> {
+    let len = bytes.len();
+    read_sections(
+        bytes,
+        len,
+        #[cfg(target_arch = "wasm32")]
+        None,
+    )
+}
+
+// The eager and HTTP readers validate the same table and exact file extents.
+// A lazy handle supplies the column bytes omitted from the in-memory prefix.
+fn read_sections(
+    bytes: OwnedBytes,
+    file_len: usize,
+    #[cfg(target_arch = "wasm32")] remote: Option<&pages::RemoteColumns<'_>>,
+) -> io::Result<ChunkMapFile> {
     let data = bytes.as_slice();
     if data.len() < HEADER_SIZE {
         return Err(io::Error::new(
@@ -830,13 +876,23 @@ pub fn read_chunk_maps(bytes: OwnedBytes) -> io::Result<ChunkMapFile> {
         let end = offset
             .checked_add(n.checked_mul(bytes_per_entry).ok_or_else(overflow)?)
             .ok_or_else(overflow)?;
-        if end > data.len() {
+        if end > file_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("chunk map section of field {field_id} exceeds file length"),
             ));
         }
         expected_offset = end;
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = remote {
+            if kind != KIND_DOC_LENGTHS {
+                // Byte norms and document maps require full validation.
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            let lengths = remote.column(field_id, count, total_tokens, offset..end)?;
+            file.doc_lengths.insert(field_id, lengths);
+            continue;
+        }
         match kind {
             KIND_CHUNK_MAP | KIND_ADDRESSED_CHUNK_MAP | KIND_DOCUMENT_MAP => {
                 let doc_ids = bytes.slice(offset..offset + n * 4);
@@ -927,6 +983,8 @@ pub fn read_chunk_maps(bytes: OwnedBytes) -> io::Result<ChunkMapFile> {
                 file.doc_lengths.insert(
                     field_id,
                     DocLengths {
+                        #[cfg(target_arch = "wasm32")]
+                        remote: None,
                         quantized: kind == KIND_BYTE_NORMS,
                         lengths: bytes.slice(offset..end),
                         num_docs: count,
@@ -936,7 +994,7 @@ pub fn read_chunk_maps(bytes: OwnedBytes) -> io::Result<ChunkMapFile> {
             }
         }
     }
-    if expected_offset != data.len() {
+    if expected_offset != file_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "trailing chunk map data",

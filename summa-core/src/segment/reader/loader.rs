@@ -1245,12 +1245,37 @@ pub async fn load_chunk_maps_file<D: Directory>(
     dir: &D,
     files: &SegmentFiles,
     schema: &Schema,
+    #[cfg(target_arch = "wasm32")] remote: Option<&crate::segment::SegmentMeta>,
 ) -> Result<crate::segment::chunk_map::ChunkMapFile> {
     if !schema
         .fields()
         .any(|(_, entry)| entry.indexed && entry.field_type == crate::dsl::FieldType::Text)
     {
         return Ok(Default::default());
+    }
+    #[cfg(target_arch = "wasm32")]
+    if let Some(meta) = remote {
+        let fields = || {
+            schema
+                .fields()
+                .filter(|(_, e)| e.indexed && e.field_type == FieldType::Text)
+        };
+        if !fields().any(|(_, e)| e.chunked) {
+            let handle = match dir.open_lazy(&files.chunks).await {
+                Ok(handle) => handle,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Default::default());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            return Ok(crate::segment::chunk_map::pages::open(
+                handle,
+                meta,
+                schema,
+                fields().count(),
+            )
+            .await?);
+        }
     }
     let handle = match dir.open_read(&files.chunks).await {
         Ok(handle) => handle,

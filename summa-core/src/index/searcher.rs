@@ -105,6 +105,9 @@ pub struct Searcher<D: Directory + 'static> {
     _snapshot: SegmentSnapshot,
     /// PhantomData for the directory generic
     _phantom: std::marker::PhantomData<D>,
+    /// The synchronous scorers of a remote query share a set of outstanding reads.
+    #[cfg(target_arch = "wasm32")]
+    norms: Option<crate::segment::chunk_map::pages::NormCache>,
     /// Loaded segment readers
     segments: Vec<Arc<SegmentReader>>,
     /// Schema
@@ -347,6 +350,8 @@ impl<D: Directory + 'static> Searcher<D> {
             #[cfg(feature = "native")]
             _snapshot,
             _phantom: std::marker::PhantomData,
+            #[cfg(target_arch = "wasm32")]
+            norms: crate::segment::chunk_map::pages::NormCache::new(&segments),
             segments,
             schema,
             default_fields,
@@ -436,6 +441,8 @@ impl<D: Directory + 'static> Searcher<D> {
                     term_cache,
                     cache_directory_namespace,
                     store_cache,
+                    #[cfg(target_arch = "wasm32")]
+                    directory.prefers_range_reads(),
                 )
                 .await
                 .map_err(|error| {
@@ -1355,6 +1362,24 @@ impl<D: Directory + 'static> Searcher<D> {
                 deadline,
                 text_stats,
             );
+        }
+
+        // Each replay rebuilds the global threshold, heaps and per-segment
+        // scorers. Fusion and diagnostic branches enter here independently.
+        #[cfg(target_arch = "wasm32")]
+        if let Some(norms) = &self.norms {
+            return norms
+                .score(|| {
+                    self.search_internal_async_budgeted(
+                        query,
+                        fetch_limit,
+                        offset,
+                        collect_positions,
+                        deadline,
+                        text_stats.clone(),
+                    )
+                })
+                .await;
         }
 
         self.run_search_cpu(self.search_internal_async_budgeted(

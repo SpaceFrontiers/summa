@@ -1,0 +1,263 @@
+//! Demand-paged BM25 lengths for immutable HTTP indexes.
+use super::*;
+use crate::directories::FileHandle;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+const PAGE: usize = 16 * 1024;
+const KEEP_PAGES: usize = (32 << 20) / PAGE;
+const MAX_PAGES: usize = (512 << 20) / PAGE;
+
+// Segment-level synchronous traversal has no replay boundary. Never hand
+// out a provisional length there, even while a search is awaiting I/O.
+thread_local! {
+    static REPLAYABLE: Cell<bool> = const { Cell::new(false) };
+}
+
+async fn scoring_pass<T>(future: impl Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        let previous = REPLAYABLE.replace(true);
+        let poll = future.as_mut().poll(cx);
+        REPLAYABLE.set(previous);
+        poll
+    })
+    .await
+}
+
+#[derive(Debug, Default)]
+struct Page {
+    data: Option<OwnedBytes>,
+    missing: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct Pages {
+    handle: FileHandle,
+    pub(super) avg_len: f32,
+    faulted: Cell<bool>,
+    resident: Cell<usize>,
+    pages: RefCell<Vec<Page>>,
+}
+
+impl Pages {
+    #[inline]
+    pub(super) fn length(&self, doc: u32) -> u32 {
+        let offset = doc as usize * 2;
+        let mut pages = self.pages.borrow_mut();
+        let page = &mut pages[offset / PAGE];
+        if let Some(bytes) = &page.data {
+            let i = offset % PAGE;
+            u16::from_le_bytes([bytes[i], bytes[i + 1]]) as u32
+        } else {
+            assert!(REPLAYABLE.get(), "HTTP lengths require a Searcher query");
+            // This pass is discarded. No scores from it may escape.
+            self.faulted.set(true);
+            page.missing = true;
+            // A low provisional score keeps competitive pruning conservative.
+            u16::MAX as u32
+        }
+    }
+}
+
+pub(crate) async fn open(
+    handle: FileHandle,
+    meta: &crate::segment::SegmentMeta,
+    schema: &crate::Schema,
+    fields: usize,
+) -> io::Result<ChunkMapFile> {
+    // The schema bounds the TOC even when some fields are absent in this segment.
+    let len =
+        usize::try_from(handle.len()).map_err(|_| io::Error::other("chunk file too large"))?;
+    let prefix = len.min(HEADER_SIZE + fields * TOC_ENTRY_SIZE);
+    let header = handle.read_bytes_range(0..prefix as u64).await?;
+    let remote = RemoteColumns {
+        handle,
+        meta,
+        schema,
+    };
+    match read_sections(header, len, Some(&remote)) {
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            read_chunk_maps(remote.handle.read_bytes().await?)
+        }
+        result => result,
+    }
+}
+
+pub(super) struct RemoteColumns<'a> {
+    handle: FileHandle,
+    meta: &'a crate::segment::SegmentMeta,
+    schema: &'a crate::Schema,
+}
+
+impl RemoteColumns<'_> {
+    pub(super) fn column(
+        &self,
+        field_id: u32,
+        docs: u32,
+        total_tokens: u64,
+        range: std::ops::Range<usize>,
+    ) -> io::Result<DocLengths> {
+        let field = crate::Field(field_id);
+        if docs != self.meta.num_docs
+            || self.schema.get_field_entry(field).is_none_or(|entry| {
+                !entry.indexed || entry.chunked || entry.field_type != crate::FieldType::Text
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid document length column",
+            ));
+        }
+        let count = range.len().div_ceil(PAGE);
+        let with_value = self
+            .meta
+            .field_stats
+            .get(&field.0)
+            .map_or(0, |s| s.doc_count);
+        Ok(DocLengths {
+            quantized: false,
+            lengths: OwnedBytes::empty(),
+            num_docs: docs,
+            total_tokens,
+            remote: Some(Rc::new(Pages {
+                handle: self.handle.slice(range.start as u64..range.end as u64),
+                avg_len: if with_value == 0 {
+                    1.0
+                } else {
+                    (total_tokens as f64 / with_value as f64) as f32
+                },
+                faulted: Cell::new(false),
+                resident: Cell::new(0),
+                pages: RefCell::new((0..count).map(|_| Page::default()).collect()),
+            })),
+        })
+    }
+}
+
+pub(crate) struct NormCache {
+    columns: Vec<Rc<Pages>>,
+    scoring: futures::lock::Mutex<()>,
+}
+
+impl NormCache {
+    pub(crate) fn new(segments: &[std::sync::Arc<crate::segment::SegmentReader>]) -> Option<Self> {
+        let columns: Vec<_> = segments
+            .iter()
+            .flat_map(|segment| {
+                segment
+                    .schema()
+                    .fields()
+                    .filter_map(|(field, _)| segment.doc_lengths(field)?.remote.clone())
+            })
+            .collect();
+        (!columns.is_empty()).then(|| Self {
+            columns,
+            scoring: futures::lock::Mutex::new(()),
+        })
+    }
+
+    pub(crate) async fn score<T, F: Future<Output = crate::Result<T>>>(
+        &self,
+        run: impl Fn() -> F,
+    ) -> crate::Result<T> {
+        // A cancelled future drops the lock. The next owner clears outstanding misses.
+        let _guard = self.scoring.lock().await;
+        begin(&self.columns);
+        for attempt in 0..8 {
+            let result = scoring_pass(run()).await?;
+            if !fill(&self.columns, attempt).await? {
+                return Ok(result);
+            }
+        }
+        Err(crate::Error::Query("norm page retry limit".into()))
+    }
+}
+
+// Release large working sets between queries. A failed or cancelled query
+// must never cause an unrelated query to demand its outstanding pages.
+fn begin(columns: &[Rc<Pages>]) {
+    let mut remaining = KEEP_PAGES;
+    for remote in columns {
+        let reset = remote.resident.get() > remaining;
+        if remote.faulted.replace(false) || reset {
+            for page in remote.pages.borrow_mut().iter_mut() {
+                page.missing = false;
+                if reset {
+                    page.data = None;
+                }
+            }
+            if reset {
+                remote.resident.set(0);
+            }
+        }
+        remaining -= remote.resident.get();
+    }
+}
+
+// Overlap independent misses across all segments. Adjacent pages use one
+// range up to 256 KiB. FileHandle limits each batch to 8 simultaneous reads.
+async fn fill(columns: &[Rc<Pages>], attempts: usize) -> io::Result<bool> {
+    let mut work = Vec::new();
+    let mut budget = MAX_PAGES;
+    for remote in columns {
+        if !remote.faulted.get() {
+            budget = budget
+                .checked_sub(remote.resident.get())
+                .ok_or_else(|| io::Error::other("norm budget exceeded"))?;
+            continue;
+        }
+        let mut pages = remote.pages.borrow_mut();
+        // Score thresholds can expose more candidates on replay. If a
+        // segment repeatedly faults, prefetch the remaining norm ranges.
+        if attempts >= 2 && pages.iter().any(|p| p.missing) {
+            for page in pages.iter_mut() {
+                page.missing = page.data.is_none();
+            }
+        }
+        let needed = pages
+            .iter()
+            .filter(|p| p.data.is_some() || p.missing)
+            .count();
+        if needed > budget {
+            return Err(io::Error::other("norm budget exceeded"));
+        }
+        budget -= needed;
+        let mut i = 0;
+        while i < pages.len() {
+            if !pages[i].missing {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            i += 1;
+            while i < pages.len() && pages[i].missing && i - start < 16 {
+                i += 1;
+            }
+            let end = (i as u64 * PAGE as u64).min(remote.handle.len());
+            work.push((remote, start, (start * PAGE) as u64..end));
+        }
+    }
+    for batch in work.chunks(FileHandle::MAX_BATCH_RANGES) {
+        let reads: Vec<_> = batch
+            .iter()
+            .map(|(r, _, range)| (&r.handle, range.clone()))
+            .collect();
+        let responses = FileHandle::read_many(&reads).await?;
+        for ((remote, start, _), bytes) in batch.iter().zip(responses) {
+            let mut pages = remote.pages.borrow_mut();
+            for i in (0..bytes.len()).step_by(PAGE) {
+                let page = &mut pages[start + i / PAGE];
+                page.data = Some(bytes.slice(i..(i + PAGE).min(bytes.len())));
+                page.missing = false;
+                remote.resident.set(remote.resident.get() + 1);
+            }
+        }
+    }
+    for (remote, _, _) in &work {
+        remote.faulted.set(false);
+    }
+    Ok(!work.is_empty())
+}

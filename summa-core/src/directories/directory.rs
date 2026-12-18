@@ -106,6 +106,12 @@ pub trait Directory: 'static {
     /// No-op default; metrics are native-only but the label is harmless.
     fn set_index_label(&self, _label: &str) {}
 
+    /// Prefer bounded range reads for immutable query payloads. In-memory
+    /// and whole-file callback backends should leave this disabled.
+    fn prefers_range_reads(&self) -> bool {
+        false
+    }
+
     /// WASM backends do not expose a native filesystem path.
     fn local_path(&self, _path: &Path) -> Option<PathBuf> {
         None
