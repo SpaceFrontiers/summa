@@ -10,6 +10,7 @@
 - [Regex queries and escaped literals](regex-query.md)
 - [Tokenization and phrase queries](dynamic-tokenizer-and-phrase.md)
 - [Chunked text](chunked-text-fields.md) and [chunked BM25](chunked-bm25.md)
+- [Paged HTTP text search in WebAssembly](paged-text-wasm.md)
 - [Formula ranking, backfill, and diagnostics](candidate-rescoring.md)
 - [Passage evidence for document nominations](document-nominated-passages.md)
 - [Web UI configuration](ux-config.md)
