@@ -550,17 +550,7 @@ pub(crate) fn build_sparse_bmp_results(
     options: &super::ScorerOptions,
 ) -> crate::Result<Option<(Vec<ScoredDoc>, SparseTermQueryInfo)>> {
     if let Some(filter) = &options.eligibility {
-        build_sparse_bmp_results_inner(
-            infos,
-            reader,
-            limit,
-            Some(&|doc| filter.contains(doc)),
-            Some(EligibleDocs {
-                primary: filter,
-                also: None,
-            }),
-            options,
-        )
+        build_sparse_bmp_results_bitset(infos, reader, limit, filter, options)
     } else {
         build_sparse_bmp_results_inner(infos, reader, limit, None, None, options)
     }
@@ -570,7 +560,7 @@ pub(crate) fn build_sparse_bmp_results(
 ///
 /// Unlike an opaque predicate, a bitset has a known cardinality: a filter that
 /// leaves only a few thousand documents is scored exactly over those documents
-/// instead of traversed (see [`super::bmp::exact_filter_applies`]).
+/// instead of traversed (see [`super::bmp::exact_filter_count`]).
 pub(crate) fn build_sparse_bmp_results_bitset(
     infos: &[SparseTermQueryInfo],
     reader: &SegmentReader,
@@ -578,41 +568,16 @@ pub(crate) fn build_sparse_bmp_results_bitset(
     bitset: &super::DocBitset,
     options: &super::ScorerOptions,
 ) -> crate::Result<Option<(Vec<ScoredDoc>, SparseTermQueryInfo)>> {
-    let outer = options.eligibility.as_deref();
+    // The Boolean planner has already intersected the bitset with outer
+    // eligibility. Direct sparse queries pass outer eligibility itself.
     build_sparse_bmp_results_inner(
         infos,
         reader,
         limit,
-        Some(&|doc| bitset.contains(doc) && outer.is_none_or(|outer| outer.contains(doc))),
-        Some(EligibleDocs {
-            primary: bitset,
-            also: outer,
-        }),
+        Some(&|doc| bitset.contains(doc)),
+        Some(bitset),
         options,
     )
-}
-
-/// The complete set of documents a filtered sparse query may return.
-#[derive(Clone, Copy)]
-struct EligibleDocs<'a> {
-    primary: &'a super::DocBitset,
-    also: Option<&'a super::DocBitset>,
-}
-
-impl EligibleDocs<'_> {
-    /// Upper bound on the eligible documents, without intersecting.
-    fn at_most(&self) -> u32 {
-        let primary = self.primary.count();
-        self.also.map_or(primary, |also| primary.min(also.count()))
-    }
-
-    fn iter(&self) -> impl Iterator<Item = crate::DocId> + '_ {
-        std::iter::successors(self.primary.next_set_bit(0), |&doc| {
-            doc.checked_add(1)
-                .and_then(|next| self.primary.next_set_bit(next))
-        })
-        .filter(|&doc| self.also.is_none_or(|also| also.contains(doc)))
-    }
 }
 
 /// Build a sparse BMP executor with a document predicate filter.
@@ -645,7 +610,7 @@ fn build_sparse_bmp_results_inner(
     reader: &SegmentReader,
     limit: usize,
     predicate: Option<&dyn Fn(crate::DocId) -> bool>,
-    eligible: Option<EligibleDocs<'_>>,
+    eligible: Option<&super::DocBitset>,
     options: &super::ScorerOptions,
 ) -> crate::Result<Option<(Vec<ScoredDoc>, SparseTermQueryInfo)>> {
     let infos = options
@@ -681,7 +646,7 @@ fn build_sparse_bmp_results_inner(
     };
     let executor_limit = bmp_executor_limit(limit, info.over_fetch_factor, bmp);
     if let Some(eligible) = eligible
-        && super::bmp::exact_filter_applies(eligible.at_most(), bmp.num_real_docs())
+        && let Some(count) = super::bmp::exact_filter_count(eligible, reader.num_docs())
     {
         let local_query;
         let prepared = if let Some(plan) = options.lsp_plan.as_ref() {
@@ -694,13 +659,17 @@ fn build_sparse_bmp_results_inner(
         let Some(prepared) = prepared else {
             return Ok(Some((Vec::new(), info)));
         };
+        let docs = std::iter::successors(eligible.next_set_bit(0), |&doc| {
+            doc.checked_add(1)
+                .and_then(|next| eligible.next_set_bit(next))
+        });
         if let Some(results) =
-            super::bmp::score_bmp_eligible_exact(bmp, prepared, eligible.iter(), executor_limit)?
+            super::bmp::score_bmp_eligible_exact(bmp, prepared, docs, executor_limit)?
         {
             log::debug!(
-                "[planner] exact filtered sparse BMP: field={}, at most {} eligible docs, {} hits",
+                "[planner] exact filtered sparse BMP: field={}, {} eligible docs, {} hits",
                 reader.schema().get_field_name(field).unwrap_or("?"),
-                eligible.at_most(),
+                count,
                 results.len()
             );
             crate::observe::bmp_exact_filter(

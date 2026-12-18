@@ -2,6 +2,17 @@
 
 ## Problem
 
+Per-segment caches multiply the dictionary memory allowance as new indexes
+and reader generations open. A shared byte ceiling bounds decoded blocks
+across those readers.
+
+The searcher's text frequency cache is separate. Each snapshot retains only
+positive frequencies for terms up to 64 bytes, across 65,536 hash slots
+shared by all fields. This bounds key data at 4 MiB plus entries and table
+overhead. A collision replaces the old entry and lookups verify both field
+and term. BM25 derives IDF from the same frequency. Absent and longer terms
+are looked up again on subsequent requests.
+
 ## Design
 
 The document store already solved this shape of problem with one byte-bounded

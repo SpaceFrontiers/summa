@@ -351,7 +351,6 @@ missing/multi-value fields, chunk ordinals/positions, sparse scoring, dense top-
 single/all-deleted compaction, Bloom reuse, abort/retry/cancellation, and concurrent
 delete/compaction. ANN tests compare complete output bytes for all five encoded
 kinds; sparse tests compare weight bits across all four quantizations.
-Performance evidence and remaining work are recorded in the
 
 References: [search contract](search-system-contract.md),
 [segment lifecycle](segment-lifecycle.md),

@@ -1,6 +1,5 @@
 """Type definitions for Summa client.
 
-All search-related types mirror the proto API structure exactly.
 Query is a dict with exactly one key matching the proto Query oneof variant.
 """
 
@@ -27,6 +26,10 @@ class TermQuery(TypedDict, total=False):
 class MatchQuery(TypedDict, total=False):
     field: Required[str]
     text: Required[str]
+    max_terms: int
+    heap_factor: float
+    proximity_weight: float
+    proximity_window: int
     # Passed to the field's tokenizer; a dynamic stemmer reads it as a
     # comma-separated language list ("ru,en"). Static tokenizers ignore it.
     tokenizer_hint: str
@@ -197,6 +200,7 @@ class SearchHit:
     candidate_scores: CandidateScores | None = None
     rrf_score: float | None = None
     rrf_contributions: list[RrfContribution] = field(default_factory=list)
+    field_ordinals: dict[str, list[int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -265,6 +269,7 @@ class SearchResponse:
     truncated: bool = False
     fusion_candidates: list[FusionCandidateList] = field(default_factory=list)
     trace: SearchTrace | None = None
+    missing_partitions: int = 0
 
 
 @dataclass

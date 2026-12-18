@@ -40,7 +40,7 @@ Rejected; do not re-add:
 - **Unbounded unaligned readers** (`read_unaligned::<u64>` past the slice end);
   every bit-packed array decodes through `horizontal_bp128::unpack_block_n`.
 - **Elias-Fano, partitioned Elias-Fano, Roaring, vertical BP128** as index
-  codecs (see [library codecs](#library-codecs-not-wired)).
+  codecs.
 - Silent decode fallbacks (unknown codec decoded as `Rounded`, zeroed TFs on a
   bad exception table). Post-admission decode failures are bugs and panic with
   a message naming the invariant.
@@ -279,8 +279,6 @@ opt-in experiment, not a default.
 - Position cursors (flag 1) give the stream offset of a block; the per-posting
   offset is the block cursor plus the tf prefix, committed at most once per
   block by phrase consumers.
-
-## Library codecs (not wired)
 
 ## Validation
 

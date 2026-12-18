@@ -171,5 +171,3 @@ index bytes. Verify actual `io_uring_setup`/submission activity and exported
 submitted/completed counters; a Cargo dependency is not evidence of use. Kernel
 availability alone does not establish performance. No such backend or measurement
 was added by this audit, so io_uring enablement remains outstanding.
-
-## Recommended order and checks

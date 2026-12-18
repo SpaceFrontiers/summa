@@ -33,6 +33,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 pub mod proto {
     tonic::include_proto!("summa");
     include!(concat!(env!("OUT_DIR"), "/proto/mutations.rs"));
+    include!(concat!(env!("OUT_DIR"), "/proto/ordinal_window.rs"));
 }
 
 use proto::index_service_server::IndexServiceServer;
@@ -134,7 +135,7 @@ struct Args {
     #[arg(long, default_value = "4096")]
     vector_training_memory_mb: usize,
 
-    /// Number of parallel indexing threads (defaults to CPU count)
+    /// Number of parallel indexing threads (defaults to CPU count / 4, minimum 1)
     #[arg(long)]
     indexing_threads: Option<usize>,
 

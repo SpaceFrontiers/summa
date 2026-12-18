@@ -6,9 +6,10 @@
 //!
 //! Key design principles:
 //! - **Lazy computation**: IDF values computed on first access, not upfront
-//! - **Per-term caching**: Each term/dimension's IDF is cached independently
+//! - **Per-term caching**: Bounded text frequencies and per-dimension sparse IDFs
 //! - **Bound to Searcher**: Stats tied to segment snapshot lifetime
 
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -17,9 +18,47 @@ use rustc_hash::FxHashMap;
 use crate::dsl::Field;
 use crate::segment::SegmentReader;
 
+// One slot per 16-bit hash across all fields of this snapshot. A positive
+// entry replaces any collision, and hits verify the full field and term.
+// At most 4 MiB of key bytes plus 65,536 fixed-size entries and table overhead.
+const MAX_CACHED_TERM_BYTES: usize = 64;
+
+struct TextFrequency {
+    field: Field,
+    term: Box<[u8]>,
+    df: u64,
+}
+
+#[derive(Default)]
+struct TextFrequencyCache {
+    slots: FxHashMap<u16, TextFrequency>,
+}
+
+impl TextFrequencyCache {
+    fn slot(field: Field, term: &[u8]) -> u16 {
+        rustc_hash::FxBuildHasher.hash_one((field, term)) as u16
+    }
+
+    fn get(&self, slot: u16, field: Field, term: &[u8]) -> Option<u64> {
+        let entry = self.slots.get(&slot)?;
+        (entry.field == field && entry.term.as_ref() == term).then_some(entry.df)
+    }
+
+    fn insert(&mut self, slot: u16, field: Field, term: &[u8], df: u64) {
+        self.slots.insert(
+            slot,
+            TextFrequency {
+                field,
+                term: term.into(),
+                df,
+            },
+        );
+    }
+}
+
 /// Lazy global statistics bound to a fixed set of segments
 ///
-/// Computes IDF values lazily on first access and caches them.
+/// Computes IDF lazily from snapshot statistics.
 /// Lifetime is bound to the Searcher that created it, ensuring
 /// statistics always match the current segment set.
 pub struct LazyGlobalStats {
@@ -31,13 +70,10 @@ pub struct LazyGlobalStats {
     sparse_idf_cache: RwLock<FxHashMap<u32, FxHashMap<u32, f32>>>,
     /// Cached total_vectors per sparse field (computed once per field, not per dim)
     sparse_total_vectors_cache: RwLock<FxHashMap<u32, u64>>,
-    /// Cached text IDF values: field_id -> (term -> idf)
-    text_idf_cache: RwLock<FxHashMap<u32, FxHashMap<String, f32>>>,
     /// Cached average field lengths: field_id -> avg_len
     avg_field_len_cache: RwLock<FxHashMap<u32, f32>>,
-    /// Cached text document frequencies: field_id -> (term -> df), summed
-    /// over the segments (chunk counts for chunked fields).
-    text_df_cache: RwLock<FxHashMap<u32, FxHashMap<Vec<u8>, u64>>>,
+    /// Positive document frequencies (chunk counts for chunked fields).
+    text_df_cache: RwLock<TextFrequencyCache>,
     /// Cached BM25 corpus size per text field (documents, or chunks for a
     /// chunked field), summed over the segments.
     text_corpus_cache: RwLock<FxHashMap<u32, u64>>,
@@ -52,9 +88,8 @@ impl LazyGlobalStats {
             total_docs,
             sparse_idf_cache: RwLock::new(FxHashMap::default()),
             sparse_total_vectors_cache: RwLock::new(FxHashMap::default()),
-            text_idf_cache: RwLock::new(FxHashMap::default()),
             avg_field_len_cache: RwLock::new(FxHashMap::default()),
-            text_df_cache: RwLock::new(FxHashMap::default()),
+            text_df_cache: RwLock::default(),
             text_corpus_cache: RwLock::new(FxHashMap::default()),
         }
     }
@@ -64,20 +99,17 @@ impl LazyGlobalStats {
     /// term dictionary lookup; without the `sync` feature it is 0 and scorers
     /// fall back to per-segment statistics.
     pub fn text_df(&self, field: Field, term: &[u8]) -> u64 {
-        {
-            let cache = self.text_df_cache.read();
-            if let Some(field_cache) = cache.get(&field.0)
-                && let Some(&df) = field_cache.get(term)
-            {
-                return df;
-            }
+        if term.len() > MAX_CACHED_TERM_BYTES {
+            return self.compute_text_df_bytes(field, term);
+        }
+        let slot = TextFrequencyCache::slot(field, term);
+        if let Some(df) = self.text_df_cache.read().get(slot, field, term) {
+            return df;
         }
         let df = self.compute_text_df_bytes(field, term);
-        self.text_df_cache
-            .write()
-            .entry(field.0)
-            .or_default()
-            .insert(term.to_vec(), df);
+        if df > 0 {
+            self.text_df_cache.write().insert(slot, field, term, df);
+        }
         df
     }
 
@@ -240,41 +272,15 @@ impl LazyGlobalStats {
         tv.max(self.total_docs)
     }
 
-    /// Get or compute IDF for a full-text term (lazy + cached)
-    ///
-    /// IDF = ln((N - df + 0.5) / (df + 0.5) + 1) (BM25 variant)
+    /// Derive BM25 IDF from the same cached document frequency used by
+    /// the broker. A second term-keyed cache would duplicate the vocabulary.
     pub fn text_idf(&self, field: Field, term: &str) -> f32 {
-        // Fast path: check cache
-        {
-            let cache = self.text_idf_cache.read();
-            if let Some(field_cache) = cache.get(&field.0)
-                && let Some(&idf) = field_cache.get(term)
-            {
-                return idf;
-            }
+        let df = self.text_df(field, term.as_bytes()) as f32;
+        if df == 0.0 {
+            return 0.0;
         }
-
-        // Slow path: compute and cache. The corpus is the field's scoring
-        // units (chunks for a chunked field), matching the local formula.
-        let df = self.compute_text_df(field, term);
         let n = self.text_corpus_size(field) as f32;
-        let df_f = df as f32;
-        let idf = if df > 0 {
-            ((n - df_f + 0.5) / (df_f + 0.5) + 1.0).ln()
-        } else {
-            0.0
-        };
-
-        // Cache the result
-        {
-            let mut cache = self.text_idf_cache.write();
-            cache
-                .entry(field.0)
-                .or_default()
-                .insert(term.to_string(), idf);
-        }
-
-        idf
+        ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
     }
 
     /// Get or compute average field length for BM25 (lazy + cached)
@@ -344,11 +350,6 @@ impl LazyGlobalStats {
         total
     }
 
-    /// Document frequency of a text term over the segments (not cached).
-    fn compute_text_df(&self, field: Field, term: &str) -> u64 {
-        self.text_df(field, term.as_bytes())
-    }
-
     /// Number of segments
     pub fn num_segments(&self) -> usize {
         self.segments.len()
@@ -361,7 +362,7 @@ impl std::fmt::Debug for LazyGlobalStats {
             .field("total_docs", &self.total_docs)
             .field("num_segments", &self.segments.len())
             .field("sparse_cache_fields", &self.sparse_idf_cache.read().len())
-            .field("text_cache_fields", &self.text_idf_cache.read().len())
+            .field("text_cache_entries", &self.text_df_cache.read().slots.len())
             .finish()
     }
 }
@@ -651,6 +652,36 @@ impl Default for GlobalStatsCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absent_terms_do_not_accumulate_in_the_snapshot() {
+        let stats = LazyGlobalStats::new(Vec::new());
+        let slot = TextFrequencyCache::slot(Field(0), b"hot");
+        stats
+            .text_df_cache
+            .write()
+            .insert(slot, Field(0), b"hot", 7);
+        for i in 0..200_000 {
+            let token = format!("miss{i:012}");
+            assert_eq!(stats.text_df(Field(0), token.as_bytes()), 0);
+            assert_eq!(stats.text_idf(Field(0), &token), 0.0);
+        }
+        assert_eq!(stats.text_df(Field(0), b"hot"), 7);
+        assert_eq!(stats.text_df_cache.read().slots.len(), 1);
+    }
+
+    #[test]
+    fn frequency_cache_collisions_never_substitute_a_different_term_or_field() {
+        let mut cache = TextFrequencyCache::default();
+        cache.insert(7, Field(1), b"first", 23);
+        assert_eq!(cache.get(7, Field(1), b"first"), Some(23));
+        assert_eq!(cache.get(7, Field(2), b"first"), None);
+        assert_eq!(cache.get(7, Field(1), b"other"), None);
+        cache.insert(7, Field(1), b"other", 41);
+        assert_eq!(cache.get(7, Field(1), b"first"), None);
+        assert_eq!(cache.get(7, Field(1), b"other"), Some(41));
+        assert_eq!(cache.slots.len(), 1);
+    }
 
     #[test]
     fn test_sparse_idf_computation() {

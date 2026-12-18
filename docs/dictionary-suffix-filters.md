@@ -4,6 +4,9 @@ September 27, 2026. Status: implemented for shared-cache term dictionaries.
 
 ## Problem
 
+Even a cached block can require a scan to rule out a missing term. A suffix
+filter can skip that scan when the requested suffix is absent.
+
 ## Design
 
 Each decoded dictionary block held by the shared cache can carry a lazily

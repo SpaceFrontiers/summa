@@ -73,6 +73,7 @@ uv run scripts/check_docs.py
 
 Read [AGENTS.md](AGENTS.md) and the [search contract](docs/search-system-contract.md)
 before search changes. See [Contributing](CONTRIBUTING.md) for client, WASM, and
+workspace checks.
 
 ## License
 

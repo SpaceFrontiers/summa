@@ -33,3 +33,8 @@ empty placeholders (empty text or bytes, JSON null); other fields and value
 types decode as before. The caller must read only the positions it asked for.
 Block lookup, decompression and the shared block cache are unchanged.
 Regression: `stored_value_window_decodes_only_requested_positions`.
+
+The [broker](broker.md) defers windowing when global fusion or a formula using
+global RRF determines the winning ordinals. These requests decode and transfer
+the full requested fields under the existing response budgets. The broker
+returns only selected values with their original, ascending ordinals.

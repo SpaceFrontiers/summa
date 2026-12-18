@@ -60,7 +60,7 @@ Request limits:
 | Binary query bytes                          |        `256 KiB` |
 | Stored fields requested                     |             `64` |
 | Aggregate requested-field name bytes        |         `16 KiB` |
-| Retained response / encoded response (each) |         `48 MiB` |
+| Retained response / encoded response (each) |        `192 MiB` |
 
 Zero-valued defaults remain supported. Derived reranker and fusion defaults are
 checked and capped at the corresponding limit; explicit values over a limit

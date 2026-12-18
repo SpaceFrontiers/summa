@@ -32,6 +32,10 @@ frequencies only; positions, which dominate the index, do not grow.
 
 ### Configuration
 
+Set `indexed<token_position, common_grams: ["data", "model"]>` on a plain
+text field at index creation. Each listed word must produce a single token
+under the field's tokenizer. See the [schema guide](schema.md).
+
 ### Index
 
 `index_text_field` already sees every token and its same-position variants.

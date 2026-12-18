@@ -1501,26 +1501,6 @@ impl<D: Directory + 'static> Searcher<D> {
     /// rayon/blocking thread) — safe to nest inside another par_iter
     /// (rayon work-stealing composes).
     #[cfg(feature = "sync")]
-    fn search_internal_sync(
-        &self,
-        query: &dyn crate::query::Query,
-        fetch_limit: usize,
-        offset: usize,
-        collect_positions: bool,
-    ) -> Result<(Vec<crate::query::SearchResult>, u32)> {
-        let text_stats = self.query_text_stats(query, None);
-        let (results, total_seen, _) = self.search_internal_sync_budgeted(
-            query,
-            fetch_limit,
-            offset,
-            collect_positions,
-            None,
-            text_stats,
-        )?;
-        Ok((results, total_seen))
-    }
-
-    #[cfg(feature = "sync")]
     fn search_internal_sync_budgeted(
         &self,
         query: &dyn crate::query::Query,
@@ -1738,69 +1718,19 @@ impl<D: Directory + 'static> Searcher<D> {
         }
         combiner.validate().map_err(crate::Error::Query)?;
 
-        // A hybrid query's sub-queries are independent (different fields and
-        // scorers), so run them concurrently instead of one after another. Each
-        // still fans out across every segment; rayon work-stealing overlaps the
-        // branches' I/O stalls and fills the cores one branch leaves idle, so a
-        // hybrid costs ~max(branch) rather than the sum. Sequential execution
-        // left that on the table — measured 10–40% over max on production.
-        //
-        // Safe to nest: sub-query parallelism sits over segment parallelism on
-        // the same shared pool (bounded by its thread count, not multiplied),
-        // and the sparse BMP random-I/O gate is acquired per branch — hybrid's
-        // binary branch never takes it, so the two cannot serialize on it.
-        // `par_iter` preserves input order for deterministic rank ties.
-        #[cfg(feature = "sync")]
-        if !self.segments.is_empty()
-            && !self.has_explicit_sparse_reads()
-            && tokio::runtime::Handle::current().runtime_flavor()
-                == tokio::runtime::RuntimeFlavor::MultiThread
-        {
-            use rayon::prelude::*;
-            let lists: Vec<(Vec<crate::query::SearchResult>, f32, u32)> =
-                tokio::task::block_in_place(|| {
-                    queries
-                        .par_iter()
-                        .map(|&(query, weight)| {
-                            let (results, seen) =
-                                self.search_internal_sync(query, fetch_limit, 0, true)?;
-                            Ok((results, weight, seen))
-                        })
-                        .collect::<Result<Vec<_>>>()
-                })?;
-            let mut total_seen = 0u32;
-            let ranked_lists = lists
-                .into_iter()
-                .map(|(results, weight, seen)| {
-                    total_seen = total_seen.saturating_add(seen);
-                    (results, weight)
-                })
-                .collect();
-            let fused =
-                crate::query::try_fuse_ranked_lists_chunked(ranked_lists, method, combiner, limit)
-                    .map_err(crate::Error::Query)?;
-            return Ok((fused, total_seen));
-        }
-
-        // Async/current-thread fallback: run the sub-queries concurrently so
-        // their awaits overlap, preserving input order for deterministic ties.
-        let lists: Vec<(Vec<crate::query::SearchResult>, f32, u32)> =
-            futures::future::try_join_all(queries.iter().map(|&(query, weight)| async move {
-                let (results, seen) = self.search_with_positions(query, fetch_limit).await?;
-                Ok::<_, crate::Error>((results, weight, seen))
-            }))
+        let branches: Vec<_> = queries.iter().map(|&(query, _)| query).collect();
+        let lists = self
+            .search_candidate_refs(&branches, fetch_limit, None)
             .await?;
-        let mut total_seen = 0u32;
-        let ranked_lists = lists
-            .into_iter()
-            .map(|(results, weight, seen)| {
-                total_seen = total_seen.saturating_add(seen);
-                (results, weight)
-            })
+        let total_seen = lists
+            .iter()
+            .fold(0u32, |sum, (_, seen)| sum.saturating_add(*seen));
+        let ranked: Vec<_> = lists
+            .iter()
+            .zip(queries)
+            .map(|((list, _), (_, weight))| (list.as_slice(), *weight))
             .collect();
-        let fused =
-            crate::query::try_fuse_ranked_lists_chunked(ranked_lists, method, combiner, limit)
-                .map_err(crate::Error::Query)?;
+        let fused = self.fuse_candidate_lists(&ranked, method, combiner, limit)?;
         Ok((fused, total_seen))
     }
 
@@ -1867,6 +1797,18 @@ impl<D: Directory + 'static> Searcher<D> {
                 "invalid candidate union branch/depth budget".into(),
             ));
         }
+        let branches: Vec<_> = queries.iter().map(Arc::as_ref).collect();
+        self.search_candidate_refs(&branches, depth, stats).await
+    }
+
+    // Both entry points validate branch and slot budgets before collecting refs.
+    // Ordered parallel iteration keeps tie-breaking independent of completion order.
+    async fn search_candidate_refs(
+        &self,
+        queries: &[&dyn crate::query::Query],
+        depth: usize,
+        stats: Option<Arc<crate::query::GlobalStats>>,
+    ) -> Result<Vec<(Vec<crate::query::SearchResult>, u32)>> {
         #[cfg(feature = "sync")]
         let lists = if !self.segments.is_empty()
             && !self.has_explicit_sparse_reads()
@@ -1880,12 +1822,12 @@ impl<D: Directory + 'static> Searcher<D> {
                         .par_iter()
                         .map(|query| {
                             let (results, seen, _) = self.search_internal_sync_budgeted(
-                                query.as_ref(),
+                                *query,
                                 depth,
                                 0,
                                 true,
                                 None,
-                                self.query_text_stats(query.as_ref(), stats.clone()),
+                                self.query_text_stats(*query, stats.clone()),
                             )?;
                             Ok((results, seen))
                         })
@@ -1952,7 +1894,7 @@ impl<D: Directory + 'static> Searcher<D> {
 
     async fn search_candidate_branches_async(
         &self,
-        queries: &[Arc<dyn crate::query::Query>],
+        queries: &[&dyn crate::query::Query],
         depth: usize,
         stats: Option<Arc<crate::query::GlobalStats>>,
     ) -> Result<Vec<(Vec<crate::query::SearchResult>, u32)>> {
@@ -1960,7 +1902,7 @@ impl<D: Directory + 'static> Searcher<D> {
             let stats = stats.clone();
             async move {
                 let (results, seen, _) = self
-                    .search_with_positions_budgeted_stats(query.as_ref(), depth, None, stats)
+                    .search_with_positions_budgeted_stats(*query, depth, None, stats)
                     .await?;
                 Ok((results, seen))
             }
@@ -2659,14 +2601,17 @@ mod search_window_tests {
 
 #[cfg(test)]
 mod fusion_parallelism_tests {
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn nomination_lists_inherit_the_same_global_bm25_statistics_as_search() {
-        use crate::query::{BooleanQuery, Query, TermQuery};
-        use std::sync::Arc;
+    use crate::query::{BooleanQuery, Query, TermQuery};
+    use std::sync::Arc;
+    async fn fixture() -> (
+        Arc<super::Searcher<crate::directories::RamDirectory>>,
+        crate::dsl::Field,
+    ) {
         let directory = crate::directories::RamDirectory::new();
         let mut builder = crate::Schema::builder();
         let text = builder.add_text_field("text", true, false);
         let config = crate::IndexConfig {
+            num_threads: 2,
             merge_policy: Box::new(crate::NoMergePolicy),
             ..Default::default()
         };
@@ -2688,6 +2633,12 @@ mod fusion_parallelism_tests {
         let index = crate::Index::open(directory, config).await.unwrap();
         let reader = index.reader().await.unwrap();
         let searcher = reader.searcher().await.unwrap();
+        (searcher, text)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nomination_lists_inherit_the_same_global_bm25_statistics_as_search() {
+        let (searcher, text) = fixture().await;
         let query: Arc<dyn Query> = Arc::new(
             BooleanQuery::new()
                 .should(TermQuery::text(text, "needle"))
@@ -2704,25 +2655,70 @@ mod fusion_parallelism_tests {
         assert_eq!(actual[0], expected);
     }
 
-    #[test]
-    fn fusion_runs_subqueries_concurrently() {
-        let source = include_str!("searcher.rs");
-        let body = source
-            .split("pub async fn search_fused_with_count")
-            .nth(1)
-            .and_then(|tail| tail.split("/// Two-stage search").next())
-            .expect("bounded fusion search implementation");
+    #[cfg(feature = "sync")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fusion_prepares_branches_concurrently_on_the_search_pool() {
+        use crate::SegmentReader;
+        use crate::query::{CountFuture, FusionMethod, MultiValueCombiner, Scorer, ScorerFuture};
+        use std::sync::{Condvar, Mutex};
 
-        // Independent hybrid branches run concurrently — rayon over the shared
-        // pool in the multi-thread sync path, joined futures in the async
-        // fallback — so a hybrid query costs ~max(branch) instead of the sum.
-        assert!(
-            body.contains(".par_iter()"),
-            "sync fusion path must run sub-queries in parallel over the rayon pool"
-        );
-        assert!(
-            body.contains("try_join_all"),
-            "async fusion fallback must run sub-queries concurrently"
-        );
+        struct Probe {
+            term: TermQuery,
+            pool: Arc<rayon::ThreadPool>,
+            entered: Mutex<usize>,
+            ready: Condvar,
+        }
+        impl std::fmt::Display for Probe {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.term.fmt(f)
+            }
+        }
+        impl Query for Probe {
+            fn scorer<'a>(&self, reader: &'a SegmentReader, limit: usize) -> ScorerFuture<'a> {
+                self.term.scorer(reader, limit)
+            }
+            fn scorer_sync<'a>(
+                &self,
+                reader: &'a SegmentReader,
+                limit: usize,
+            ) -> crate::Result<Box<dyn Scorer + 'a>> {
+                self.term.scorer_sync(reader, limit)
+            }
+            fn count_estimate<'a>(&self, reader: &'a SegmentReader) -> CountFuture<'a> {
+                self.term.count_estimate(reader)
+            }
+            fn text_terms(&self, out: &mut Vec<(crate::dsl::Field, Vec<u8>)>) {
+                assert!(self.pool.current_thread_index().is_some());
+                let mut entered = self.entered.lock().unwrap();
+                *entered += 1;
+                self.ready.notify_all();
+                let (entered, _) = self
+                    .ready
+                    .wait_timeout_while(entered, std::time::Duration::from_secs(5), |n| *n < 2)
+                    .unwrap();
+                assert_eq!(*entered, 2);
+                self.term.text_terms(out);
+            }
+        }
+        let (searcher, text) = fixture().await;
+        let branch = Probe {
+            term: TermQuery::text(text, "needle"),
+            pool: searcher.search_pool.clone(),
+            entered: Mutex::new(0),
+            ready: Condvar::new(),
+        };
+        let (hits, seen) = searcher
+            .search_fused_with_count(
+                &[(&branch, 1.0), (&branch, 1.0)],
+                6,
+                6,
+                FusionMethod::Rrf { k: 60.0 },
+                MultiValueCombiner::Max,
+            )
+            .await
+            .unwrap();
+        assert_eq!(*branch.entered.lock().unwrap(), 2);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(seen, 6);
     }
 }

@@ -87,6 +87,10 @@ def test_query_builder_preserves_recursive_fusion_options():
                                         "match": {
                                             "field": "title",
                                             "text": "search engine",
+                                            "max_terms": 1,
+                                            "heap_factor": 0.75,
+                                            "proximity_weight": 2,
+                                            "proximity_window": 4,
                                         }
                                     }
                                 ]
@@ -103,7 +107,45 @@ def test_query_builder_preserves_recursive_fusion_options():
     assert query.WhichOneof("query") == "fusion"
     assert query.fusion.rrf_k == 42
     assert query.fusion.queries[0].weight == pytest.approx(0.75)
-    assert query.fusion.queries[0].query.boolean.must[0].WhichOneof("query") == "match"
+    match = query.fusion.queries[0].query.boolean.must[0].match
+    assert (match.max_terms, match.heap_factor) == (1, 0.75)
+    assert (match.proximity_weight, match.proximity_window) == (2, 4)
+
+
+@pytest.mark.asyncio
+async def test_search_forwards_budget_and_preserves_windowed_ordinals():
+    from summa_client_python import summa_pb2 as pb
+
+    client = SummaClient()
+    client._ensure_connected = lambda: None
+    client._search_stub = AsyncMock()
+    client._search_stub.Search.return_value = pb.SearchResponse(
+        hits=[
+            pb.SearchHit(
+                fields={
+                    "span": FieldValueList(
+                        values=[FieldValue(text="one")], ordinals=[1]
+                    ),
+                    "title": FieldValueList(values=[FieldValue(text="book")]),
+                }
+            )
+        ],
+        truncated=True,
+        missing_partitions=1,
+    )
+    result = await client.search(
+        "docs",
+        query={"match": {"field": "body", "text": "needle"}},
+        fields_to_load=["span", "title"],
+        time_budget_ms=25,
+        ordinal_window={"fields": ["span"], "top": 1, "radius": 0},
+    )
+    sent = client._search_stub.Search.call_args.args[0]
+    assert sent.time_budget_ms == 25
+    assert sent.ordinal_window == pb.OrdinalWindow(fields=["span"], top=1)
+    assert result.hits[0].fields == {"span": ["one"], "title": "book"}
+    assert result.hits[0].field_ordinals == {"span": [1]}
+    assert result.truncated and result.missing_partitions == 1
 
 
 def test_sparse_query_preserves_optional_exhaustive_presence():

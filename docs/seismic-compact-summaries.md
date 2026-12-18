@@ -20,8 +20,7 @@ saved routing census further separates 563,398,111 dimension bytes and
 505,785,242 occurrence-end bytes: **1.069 GB, or 50.0% of summary arrays, is
 directories**. There are 300,453,433 directory entries across 109,870 term
 payloads. These are repeated term-local coordinates, not distinct vocabulary
-items. Evidence: `.context/seismic-copy-merge/summary-routing-census.json`;
-the aggregate fixture census and pressure results are recorded in the
+items. Evidence: `.context/seismic-copy-merge/summary-routing-census.json`.
 
 The previous fixed widths use the largest absolute coordinate and occurrence
 position within a term. Both arrays are monotone, so representing local ranges
@@ -310,8 +309,6 @@ cluster quantizers remain separate in this locality experiment. Query-time
 scratch must not grow with corpus size; encoder scratch is bounded by an
 admitted term. Default merge copies either encoded layout, without retraining.
 
-### Revised read policy (user requested)
-
 ### Version-5 occurrence layout
 
 The term footer remains 40 bytes; magic is `0x34544d53`. Byte 27 is the
@@ -341,4 +338,3 @@ chooses subset encoding for 54,648 of 109,870 terms: ID bytes fall from
 418,818,287 to 332,618,612 (20.6%). Weight codes remain 650,174,079 bytes.
 Summary arrays become 1,328,345,178 bytes (another 6.1% reduction), and the
 complete index becomes 2,728,494,428 bytes (another 3.1% reduction).
-

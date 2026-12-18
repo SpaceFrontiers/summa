@@ -367,7 +367,7 @@ not selected after paired ARM/x86 measurements. Coarse ratio-bound group
 admission also regresses the actual workload despite successful group skips
 in its regression fixture. Main retains the existing impact-only coarse proof.
 The SIMD codec remains opt-in: it reduces storage and residency without an
-x86 top-10 win. Exact results are preserved throughout. See the
+x86 top-10 win. Exact results are preserved throughout.
 
 ## Merge review: bounded planning and norm preservation (September 17)
 

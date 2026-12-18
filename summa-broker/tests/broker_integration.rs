@@ -1215,3 +1215,37 @@ async fn configured_coordinator_budget_accepts_large_compressed_partition_respon
     assert_eq!(error.code(), tonic::Code::ResourceExhausted);
     assert!(error.message().contains("decompressing"), "{error}");
 }
+
+#[tokio::test]
+async fn pointwise_default_page_includes_hits_with_and_without_tracing() {
+    let (mocks, broker) = partitioned_fixture().await;
+    for (i, mock) in mocks.iter().enumerate() {
+        mock.state.lock().search_response = SearchResponse {
+            hits: vec![scored_hit(&format!("shard{i}"), 1.)],
+            total_hits: 1,
+            ..Default::default()
+        };
+    }
+    let mut client = broker_search_client(&broker).await;
+    for tracing in [false, true] {
+        for mock in &mocks {
+            mock.state.lock().search_response.trace = tracing.then(|| SearchTrace {
+                shards: vec![ShardSearchTrace::default()],
+            });
+        }
+        for offset in [0, 1] {
+            let mut request = simple_search_request("documents");
+            request.limit = 0;
+            request.offset = offset;
+            request.tracing = tracing;
+            let response = client.search(request).await.unwrap().into_inner();
+            assert_eq!(response.total_hits, mocks.len() as u64);
+            assert_eq!(response.hits.len(), mocks.len() - offset as usize);
+            for mock in &mocks {
+                let state = mock.state.lock();
+                let sent = state.search_requests.last().unwrap();
+                assert_eq!((sent.offset, sent.limit), (0, offset + 10));
+            }
+        }
+    }
+}

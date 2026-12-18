@@ -7,4 +7,4 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 description = "Canonical protobuf sources for Summa"
-include = ["Cargo.toml", "README.md", "src/lib.rs", "*.proto", "mutations.rs"]
+include = ["Cargo.toml", "README.md", "src/lib.rs", "*.proto", "mutations.rs", "ordinal_window.rs"]

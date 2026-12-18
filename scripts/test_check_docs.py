@@ -18,13 +18,29 @@ class DocumentationChecks(unittest.TestCase):
                 "<a id='custom'></a>\n\n"
                 "```md\n# Fake heading\n[example](missing.md)\n```\n"
             )
-            anchors, links = parse_document(page)
+            anchors, links, _ = parse_document(page)
             self.assertEqual(
                 anchors, {"hello-api", "hello-api-1", "привет-мир", "custom"}
             )
             self.assertEqual(
                 [url for url, _ in links],
                 ["other.md#hello", "other(file).md", "plot.svg"],
+            )
+
+    def test_empty_sections_include_final_headings_but_allow_subsections(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            page = root / "guide.md"
+            page.write_text(
+                "# Guide\n## Empty\n## Example\n```\n# literal\n```\n## Final\n"
+            )
+            errors, _, _ = check(root, [page])
+            self.assertEqual(
+                errors,
+                [
+                    "guide.md:2: empty section: Empty",
+                    "guide.md:7: empty section: Final",
+                ],
             )
 
     def test_missing_links_anchors_navigation_are_reported(self):

@@ -52,8 +52,8 @@ Run all hooks with `pre-commit run --all-files` and
 - Update the owning design document before substantial changes; preserve format,
   lifecycle, and native/WASM contracts.
 - Keep documentation concise and source links relative. Label proposals and
-  historical results; preserve their dates, workloads, and raw evidence.
-  for performance claims.
+  historical results. Preserve dates, workloads, and raw evidence for
+  performance claims.
 - Open PRs against `main`; describe the behavior, validation, and unrun checks.
 
 Use the [issue templates](.github/ISSUE_TEMPLATE/) for bugs and feature requests.

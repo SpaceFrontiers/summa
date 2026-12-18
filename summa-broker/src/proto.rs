@@ -11,6 +11,7 @@
 pub mod summa {
     tonic::include_proto!("summa");
     include!(concat!(env!("OUT_DIR"), "/proto/mutations.rs"));
+    include!(concat!(env!("OUT_DIR"), "/proto/ordinal_window.rs"));
 }
 
 pub mod broker {

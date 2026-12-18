@@ -231,7 +231,11 @@ Reads:
   text terms (skipped for queries without BM25 terms or when the caller
   already supplied `text_stats`), sums them, and sends the sum as
   `SearchRequest.text_stats` so every partition scores with corpus-wide
-  document frequencies and lengths. Plain pointwise searches query partitions
+  document frequencies and lengths. Capped match queries in common filters
+  use the same frequencies as scoring branches. Merged and coordinated pages
+  resolve a zero limit to 10 before adding the offset. Single-backend
+  passthrough leaves that default to the server. Top-level fusion requires
+  `time_budget_ms=0`. Plain pointwise searches query partitions
   with `offset=0, limit=offset+limit` and merge by score descending, ties by
   `segment_id` and then each shard's own order (physical for constant-score
   queries on reordered fields, [physical tie order](physical-tie-order.md)). Top-level fusion without the legacy vector reranker
@@ -249,12 +253,20 @@ Reads:
   `total_hits` = saturating sum, timings = maximum plus coordinator work,
   `truncated` = any (incomplete candidate exports are rejected). Admission
   takes one permit per partition backend and retains it through coordinator CPU work.
+- For global fusion and formulas using global RRF, the broker applies
+  `ordinal_window` to the final page using the final passage scores. Shards
+  return the requested stored fields from the nomination snapshot in full.
+  This can increase transfer size for long documents. The response and
+  coordinator byte limits still apply. Request only the fields you need.
+  Formulas without global RRF can window on each shard. Extra scoring rows
+  needed by the combiner do not expand the window beyond the reported ordinals.
 - `GetDocument` asks every partition; the one holding the segment answers.
 - `GetIndexInfo` sums document/segment/memory counts and per-field stats;
   `GetTextStats` merges like the search prepass.
 
-Partial partition failure fails the request (`partition '<shard>' of index
-'<name>': <status>`) — a silently-partial result set is a wrong answer.
+By default any partition failure fails the request. With
+`--partial-partition-reads`, check `missing_partitions` on successful reads
+for unavailable or omitted partitions.
 The admin `GetTopology` reports `merge_policy = "score"` and the cached
 primary-key field for partitioned indexes.
 

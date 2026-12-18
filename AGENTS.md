@@ -7,6 +7,11 @@ Existing design documents describe implemented constraints, not optional advice.
 
 ## Work loop
 
+1. Locate the owning component and read its design guide.
+2. Reproduce a bug with a regression test, then fix the owning path.
+3. Update affected documentation and run the checks in the
+   [validation matrix](docs/search-system-contract.md#repeatable-validation).
+
 ## Non-negotiable constraints
 
 - Merge compatible encoded blocks/runs by copying and remapping small metadata.
@@ -26,3 +31,4 @@ Existing design documents describe implemented constraints, not optional advice.
 
 Use [the code map and validation matrix](docs/search-system-contract.md) to
 maintain these rules with the implementation. Record remaining review findings
+and any checks you could not run in the handoff.

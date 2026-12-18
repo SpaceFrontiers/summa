@@ -1,6 +1,6 @@
 # Documentation
 
-[Quick start](../README.md#quick-start) · [Packages](../README.md#packages) ·
+[Quick start](../README.md#quick-start) · [Packages](../README.md#packages)
 
 ## Search and schema
 
@@ -76,7 +76,8 @@
 
 ## Documentation checks
 
-
+Run `uv run scripts/check_docs.py` at the repository root to check local links,
+guide navigation and empty Markdown sections introduced with `#` headings.
 
 ## Additional guides
 

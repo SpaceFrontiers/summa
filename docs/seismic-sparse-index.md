@@ -150,9 +150,7 @@ budget is zero. `copy` retains eligible metadata on the heap;
 `mlock` locks eligible pages subject to OS limits. Copy-mode memory can swap on a
 swap-enabled host. Opening visits row and term directories, not summary payloads. Include open time, faults,
 query latency and actual memory limits in measurements. See
-[metadata pinning](hot-metadata-pinning.md) for accounting and priorities and the
-
-## Validation gate
+[metadata pinning](hot-metadata-pinning.md) for accounting and priorities.
 
 ## Partition storage design, version 3
 

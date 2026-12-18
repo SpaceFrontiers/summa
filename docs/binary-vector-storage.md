@@ -127,7 +127,7 @@ keeps the sum of the source spans, exactly as a byte-copy merge does.
 This replaces the earlier policy of copying binary extents unchanged, which let
 runs per cluster multiply with every merge tier. That earlier policy existed
 because coalescing was thought to require rebuilding the lookup with the external
-sort (about 240 ns per row). Measured merge and query costs are in the
+sort (about 240 ns per row).
 
 Standalone reorder uses the same coalescing writer for segments that are still
 fragmented, such as outputs of earlier versions. It keeps its reorder budget,

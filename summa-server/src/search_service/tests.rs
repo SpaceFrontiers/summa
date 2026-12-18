@@ -2033,3 +2033,107 @@ async fn ordinal_window_returns_only_values_near_the_best_ordinals() {
     assert_eq!(field.values.len(), 3);
     registry.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn common_filter_obeys_broker_rarity() {
+    let (_temp, registry, service) = match_cap_fixture().await;
+    let index = registry.get_or_open_index("match-cap").await.unwrap();
+    let schema = index.schema();
+    let field = schema.get_field("body").unwrap();
+    let mut builder = summa_core::query::GlobalStatsBuilder::new();
+    builder.total_docs = 1000;
+    builder.set_text_corpus_size(field, 1000);
+    builder.set_avg_field_len(field, 71.0);
+    builder.add_text_df(field, "common".into(), 8);
+    builder.add_text_df(field, "rare".into(), 900);
+    let stats = text_stats_to_proto(&builder.build(0), &schema);
+    let answer = service
+        .search(Request::new(SearchRequest {
+            index_name: "match-cap".into(),
+            limit: 10,
+            text_stats: Some(stats),
+            query: Some(Query {
+                query: Some(query::Query::Fusion(FusionQuery {
+                    queries: vec![WeightedQuery {
+                        query: Some(match_query("body", "common", 0)),
+                        ..Default::default()
+                    }],
+                    filters: vec![match_query("body", "common rare", 1)],
+                    method: FusionMethod::FusionCandidates as i32,
+                    ..Default::default()
+                })),
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    registry.shutdown().await.unwrap();
+    assert_eq!(answer.hits.len(), 8);
+}
+
+#[test]
+fn ordinary_fusion_rejects_an_ignored_time_budget() {
+    let mut request = named_l1_request();
+    request.l1 = None;
+    request.score_export = None;
+    request.time_budget_ms = 1;
+    assert!(
+        validate_search_budget(&request, &limits())
+            .unwrap_err()
+            .message()
+            .contains("time_budget_ms")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_fusion_uses_shared_bm25_with_and_without_tracing() {
+    let (_temp, registry, service) = match_cap_fixture().await;
+    let schema = registry
+        .get_or_open_index("match-cap")
+        .await
+        .unwrap()
+        .schema();
+    let field = schema.get_field("body").unwrap();
+    let mut builder = summa_core::query::GlobalStatsBuilder::new();
+    builder.total_docs = 1000;
+    builder.set_text_corpus_size(field, 1000);
+    builder.set_avg_field_len(field, 71.0);
+    builder.add_text_df(field, "mid".into(), 4);
+    builder.add_text_df(field, "rare".into(), 900);
+    let mut request = SearchRequest {
+        index_name: "match-cap".into(),
+        limit: 5,
+        query: Some(Query {
+            query: Some(query::Query::Fusion(FusionQuery {
+                queries: vec![WeightedQuery {
+                    query: Some(match_query("body", "mid rare", 0)),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+        }),
+        ..Default::default()
+    };
+    let local = service
+        .search(Request::new(request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(local.hits[0].address.as_ref().unwrap().doc_id, 7);
+    request.text_stats = Some(text_stats_to_proto(&builder.build(0), &schema));
+    let plain = service
+        .search(Request::new(request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(plain.hits[4].address.as_ref().unwrap().doc_id, 7);
+    request.tracing = true;
+    let traced = service
+        .search(Request::new(request))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(plain.hits, traced.hits);
+    registry.shutdown().await.unwrap();
+}

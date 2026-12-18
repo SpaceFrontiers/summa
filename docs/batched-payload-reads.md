@@ -408,8 +408,6 @@ when attaching a new directory generation, so stale handles remain closed while
 recreated indexes can open. This is directory I/O ownership within the existing
 per-name server delete transaction, not a second segment lifecycle.
 
-### Final follow-up evidence
-
 ## Hybrid sparse reads (September 26)
 
 The implementation keeps the sparse file's metadata and synchronous source
@@ -560,4 +558,3 @@ shutdown. Neither change alters successful pool reads or payload formats.
 
 the regressions, final-source validation and comparison against the original
 ring and pool. Backend, worker-count and sparse-read defaults remain unchanged.
-
