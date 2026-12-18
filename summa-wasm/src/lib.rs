@@ -11,9 +11,11 @@
 mod idb;
 mod ipfs_index;
 mod local_index;
+mod paged;
 mod query;
 mod registry;
 mod remote_index;
+pub use paged::PagedRemoteIndex;
 mod searcher;
 
 use wasm_bindgen::prelude::*;

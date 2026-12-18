@@ -157,3 +157,7 @@ npm test -- --run
 `build.sh` selects available LLVM tools for zstd cross-compilation and generates
 `pkg/`. The root `package.json` is the private test harness; `pkg/` is the
 publishable package. For a browser UI, see [summa-web](../summa-web/README.md).
+
+## Paged HTTP text search
+
+For an immutable index with a single plain indexed text field and U16 document lengths, use `new PagedRemoteIndex(baseUrl)`, then await `load()` and `search(query, limit)`. The HTTP server needs HEAD and byte ranges. Serialize calls on one instance. The [paged text design](../docs/paged-text-wasm.md) covers unsupported layouts, query retries and memory costs. Use `RemoteIndex` for structured queries, chunked fields and IndexedDB.

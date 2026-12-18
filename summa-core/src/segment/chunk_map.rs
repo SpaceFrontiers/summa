@@ -35,6 +35,9 @@ use rustc_hash::FxHashMap;
 use crate::DocId;
 use crate::directories::OwnedBytes;
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod pages;
+
 const MAGIC: u32 = 0x4B4E_4843; // "CHNK"
 const VERSION: u32 = 5;
 const DOCUMENT_VERSION: u32 = 4;
@@ -475,6 +478,8 @@ fn gather_lengths<const STRICT: bool>(bytes: &[u8], ids: &[u32], out: &mut [u32]
 /// mapped `.chunks` file.
 #[derive(Debug, Clone)]
 pub struct DocLengths {
+    #[cfg(target_arch = "wasm32")]
+    remote: Option<std::rc::Rc<pages::Pages>>,
     quantized: bool,
     lengths: OwnedBytes,
     num_docs: u32,
@@ -490,6 +495,8 @@ impl DocLengths {
             bytes.extend_from_slice(&len.to_le_bytes());
         }
         Self {
+            #[cfg(target_arch = "wasm32")]
+            remote: None,
             quantized: false,
             lengths: OwnedBytes::new(bytes),
             num_docs: lengths.len() as u32,
@@ -525,6 +532,14 @@ impl DocLengths {
     /// representative. Token totals retain the original unsaturated counts.
     #[inline]
     pub fn length(&self, doc_id: DocId) -> u32 {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = &self.remote {
+            return if doc_id < self.num_docs {
+                remote.length(doc_id)
+            } else {
+                0
+            };
+        }
         if self.quantized {
             return super::norms::decode(self.norm_code(doc_id));
         }
@@ -538,6 +553,17 @@ impl DocLengths {
     }
 
     pub(crate) fn gather_lengths(&self, ids: &[u32], out: &mut [u32]) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = &self.remote {
+            for (&id, value) in ids.iter().zip(out) {
+                *value = if id < self.num_docs {
+                    remote.length(id)
+                } else {
+                    0
+                };
+            }
+            return;
+        }
         if self.quantized {
             for (&id, value) in ids.iter().zip(out) {
                 *value = self.length(id);
@@ -927,6 +953,8 @@ pub fn read_chunk_maps(bytes: OwnedBytes) -> io::Result<ChunkMapFile> {
                 file.doc_lengths.insert(
                     field_id,
                     DocLengths {
+                        #[cfg(target_arch = "wasm32")]
+                        remote: None,
                         quantized: kind == KIND_BYTE_NORMS,
                         lengths: bytes.slice(offset..end),
                         num_docs: count,
