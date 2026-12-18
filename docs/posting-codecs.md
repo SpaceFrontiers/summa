@@ -215,6 +215,34 @@ and probes that exceed the budget use the full reader. Complete membership
 and position-aware requests keep their existing plans. Failures reading
 selected ranges propagate to the caller.
 
+### Remote MaxScore, phrase positions and read costs
+
+For exact, plain single-field OR ranking with one long term and up to 512
+postings in the remaining short terms, a private MaxScore pass establishes
+a lower bound on the final kth score. It cannot publish a shared threshold.
+The long term uses its original IDF. Every block overlapping a short-list
+candidate is probed. Elsewhere, L1 and L0 maximum frequencies and minimum
+lengths bound the score of a document that matches only the long term. A
+strict comparison with the usual rounding margin retains ties. Competitive
+blocks contribute all their documents. Original term order and the normal
+MaxScore executor determine the final scores. Missing bounds, too few initial
+hits, deletions, eligibility filters, proximity, chunking, and approximate
+ranking keep the ordinary exhaustive I/O path.
+
+For a lazy plain phrase of up to 16 terms with at most 256 lead documents,
+intersect document lists before loading positions. Original posting cursors
+select POS5 or POS6 payload blocks through the value directory, including
+short blocks from merges. The position directory is capped at 32 MiB and
+selected payloads use the standard range batch limits. No on-disk format
+or publication change is required.
+
+A lazy file shares timing estimates with its slices. Successful small reads
+estimate latency and large reads estimate throughput. Completions below
+0.5 ms are ignored to reduce cache bias. The planner charges each extra
+serial round or concurrent wave one bandwidth-delay product (8 KiB cold,
+clamped to 4 KiB through 1 MiB). A plan that costs at least one sequential
+read falls back. Timing never changes eligibility or scores.
+
 ### Footer flags describe stored layout
 
 The unknown-bit mask is the compile-time constant `0xff`, one test per footer.

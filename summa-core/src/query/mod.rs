@@ -77,6 +77,7 @@ mod prefix;
 mod proximity;
 mod range;
 mod regex;
+mod remote_maxscore;
 mod required_text;
 mod reranker;
 mod scoring;

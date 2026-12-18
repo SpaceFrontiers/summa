@@ -13,6 +13,7 @@ use summa_core::{Document, Field, RamDirectory, SchemaBuilder};
 #[derive(Default)]
 struct Reads {
     postings: Vec<Range<u64>>,
+    positions: Vec<Range<u64>>,
     fail_footer: bool,
 }
 
@@ -46,7 +47,8 @@ impl Directory for LazyPostings {
 
     async fn open_lazy(&self, path: &Path) -> io::Result<FileHandle> {
         let file = self.ram.open_lazy(path).await?;
-        if path.extension().is_none_or(|ext| ext != "post") {
+        let positions = path.extension().is_some_and(|ext| ext == "pos");
+        if !positions && path.extension().is_none_or(|ext| ext != "post") {
             return Ok(file);
         }
         let reads = self.reads.clone();
@@ -58,7 +60,11 @@ impl Directory for LazyPostings {
                 Box::pin(async move {
                     {
                         let mut reads = reads.lock().unwrap();
-                        reads.postings.push(range.clone());
+                        if positions {
+                            reads.positions.push(range.clone());
+                        } else {
+                            reads.postings.push(range.clone());
+                        }
                         if reads.fail_footer && range.end - range.start == 44 {
                             return Err(io::Error::other("injected posting read failure"));
                         }
@@ -223,4 +229,94 @@ async fn ranked_and_reads_selected_posting_ranges_and_preserves_stock_results() 
     let query = and(text, &["common", "rare"]);
     let error = remote.search(&query, 5).await.unwrap_err();
     assert!(error.to_string().contains("injected posting read failure"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ranked_union_and_phrase_keep_full_scores_with_sparse_io() {
+    use summa_core::dsl::PositionMode;
+    use summa_core::query::PhraseQuery;
+    use summa_core::segment::{SegmentBuilder, SegmentId};
+    let ram = RamDirectory::new();
+    let mut schema = SchemaBuilder::default();
+    let text = schema.add_text_field("text", true, false);
+    schema.set_positions(text, PositionMode::TokenPosition);
+    let schema = Arc::new(schema.build());
+    let mut builder = SegmentBuilder::new(schema.clone(), Default::default()).unwrap();
+    for i in 0..50_000 {
+        let mut doc = Document::new();
+        let mut value = "common filler common ".repeat(3 + i % 4);
+        if i < 40 || i == 40_004 {
+            value.push_str("rare ");
+        }
+        if i == 1000 {
+            value.push_str("unique ");
+        }
+        doc.add_text(text, value);
+        builder.add_document(doc).unwrap();
+    }
+    let id = SegmentId::new();
+    builder.build(&ram, id, None).await.unwrap();
+    let ids = [id.to_hex()];
+    let local = Searcher::open(Arc::new(ram.clone()), schema.clone(), &ids, 32)
+        .await
+        .unwrap();
+    let reads = Arc::new(Mutex::new(Reads::default()));
+    let remote = Searcher::open(
+        Arc::new(LazyPostings {
+            ram,
+            reads: reads.clone(),
+        }),
+        schema,
+        &ids,
+        32,
+    )
+    .await
+    .unwrap();
+    let bytes = |ranges: &[Range<u64>]| ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+    let common = TermQuery::text(text, "common");
+    remote.search(&common, 10).await.unwrap();
+    let full = bytes(&std::mem::take(&mut reads.lock().unwrap().postings));
+    for tokens in [
+        &["common", "rare"][..],
+        &["rare", "common", "unique"],
+        &["unique", "common"],
+    ] {
+        let query = tokens.iter().fold(BooleanQuery::new(), |q, t| {
+            q.should(TermQuery::text(text, *t))
+        });
+        let expected = local
+            .search_with_offset_and_count_sync(&query, 10, 0)
+            .unwrap();
+        let actual = remote.search_with_count(&query, 10).await.unwrap();
+        assert_eq!(exact_hits(&actual), exact_hits(&expected));
+        let postings = std::mem::take(&mut reads.lock().unwrap().postings);
+        eprintln!(
+            "{tokens:?} read {} bytes against {full} common posting bytes",
+            bytes(&postings)
+        );
+        if tokens.contains(&"rare") {
+            assert!(bytes(&postings) * 4 < full);
+        } else {
+            assert!(bytes(&postings) >= full);
+        }
+    }
+    remote
+        .search(&PhraseQuery::text(text, "common filler"), 10)
+        .await
+        .unwrap();
+    let all = bytes(&std::mem::take(&mut reads.lock().unwrap().positions));
+    for phrase in ["common rare", "rare common", "common filler common rare"] {
+        let query = PhraseQuery::text(text, phrase);
+        let expected = local
+            .search_with_offset_and_count_sync(&query, 10, 0)
+            .unwrap();
+        let actual = remote.search_with_count(&query, 10).await.unwrap();
+        assert_eq!(exact_hits(&actual), exact_hits(&expected));
+        let positions = std::mem::take(&mut reads.lock().unwrap().positions);
+        eprintln!(
+            "{phrase} read {} position bytes against {all} for the dense phrase",
+            bytes(&positions)
+        );
+        assert!(bytes(&positions) * 4 < all);
+    }
 }

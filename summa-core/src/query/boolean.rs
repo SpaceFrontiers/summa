@@ -220,7 +220,7 @@ fn build_should_scorer<'a>(scorers: Vec<Box<dyn Scorer + 'a>>) -> Box<dyn Scorer
 macro_rules! boolean_plan {
     ($must:expr, $should:expr, $must_not:expr, $global_stats:expr, $proximity:expr, $text_tuning:expr,
      $reader:expr, $limit:expr, $scorer_options:expr,
-     $scorer_fn:ident, $get_postings_fn:ident, $read_postings_fn:ident, $execute_fn:ident
+     $scorer_fn:ident, $get_postings_fn:ident, $read_postings_fn:ident, $df_fn:ident, $execute_fn:ident
      $(, $aw:tt)*) => {{
         let must: &[Arc<dyn Query>] = &$must;
         let should_flat = flatten_should(&$should);
@@ -273,8 +273,7 @@ macro_rules! boolean_plan {
                         stats.text_df(info.field, &String::from_utf8_lossy(&info.term))
                     }) {
                         Some(df) => df,
-                        None => reader.$get_postings_fn(info.field, &info.term) $(. $aw)* ?
-                            .map_or(0, |pl| u64::from(pl.doc_count())),
+                        None => u64::from(reader.$df_fn(info.field, &info.term) $(. $aw)* ?),
                     };
                     doc_freqs.push(Some(df));
                 }
@@ -439,6 +438,21 @@ macro_rules! boolean_plan {
                 prepare_text_maxscore(should, reader, global_stats)
                 && text_maxscore_allowed(reader, text_field, scorer_options.collect_positions)
             {
+                $(
+                    if $proximity.is_none() && $text_tuning.0 == 1.0 && $text_tuning.1 == 0
+                        && let Some(lists) = super::remote_maxscore::plan(
+                            reader, &infos, avg_field_len, limit, &scorer_options,
+                        ).$aw?
+                    {
+                        return finish_text_maxscore(
+                            lists, avg_field_len, reader.doc_lengths(text_field), limit,
+                            &std::cell::Cell::new(scorer_options.initial_threshold),
+                            reader, text_field, None,
+                            super::Bm25Params::for_field(reader.schema(), text_field),
+                            None, 1.0, scorer_options.shared_threshold.as_ref(),
+                        );
+                    }
+                )*
                 let mut posting_lists = Vec::with_capacity(infos.len());
                 let mut term_bytes: Vec<Vec<u8>> = Vec::new();
                 for info in infos.drain(..) {
@@ -1212,6 +1226,7 @@ impl Query for BooleanQuery {
                 scorer_with_options,
                 get_postings,
                 read_text_postings,
+                text_doc_freq,
                 execute,
                 await
             )
@@ -1251,6 +1266,7 @@ impl Query for BooleanQuery {
             scorer_sync_with_options,
             get_postings_sync,
             read_text_postings_sync,
+            text_doc_freq_sync,
             execute_sync
         )
     }

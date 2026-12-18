@@ -2837,18 +2837,19 @@ impl SegmentReader {
         Ok(self.postings.read(self.text_posting_extent(info)?).await?)
     }
 
-    pub(crate) async fn probe_text_frequencies(
+    pub(crate) async fn probe_text_blocks(
         &self,
         info: &TermInfo,
         candidates: &[DocId],
-    ) -> Result<Option<Vec<Option<u32>>>> {
+        competitive: Option<&(dyn Fn(u32, u32) -> bool + Sync)>,
+    ) -> Result<Option<Vec<(DocId, u32)>>> {
         if info.external_info().is_none() {
             return Ok(None);
         }
         let range = self.text_posting_extent(info)?;
         Ok(self
             .postings
-            .probe_frequencies(range, info.doc_freq(), candidates)
+            .probe_blocks(range, info.doc_freq(), candidates, competitive)
             .await?)
     }
 

@@ -72,10 +72,17 @@ pub(super) async fn execute(
             continue;
         }
         let found = match reader
-            .probe_text_frequencies(&metadata[index], &docs)
+            .probe_text_blocks(&metadata[index], &docs, None)
             .await?
         {
-            Some(found) => found,
+            Some(rows) => docs
+                .iter()
+                .map(|doc| {
+                    rows.binary_search_by_key(doc, |row| row.0)
+                        .ok()
+                        .map(|i| rows[i].1)
+                })
+                .collect::<Vec<_>>(),
             None => {
                 log::debug!("Selective AND: reading full posting extent for required term");
                 let list = reader.read_text_postings(&metadata[index]).await?;

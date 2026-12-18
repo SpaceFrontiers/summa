@@ -752,6 +752,10 @@ impl Drop for TermCursor<'_> {
     }
 }
 
+pub(super) fn conservative_threshold(threshold: f32, terms: usize) -> f32 {
+    threshold - threshold.abs() * (4.0 * terms as f32 * f32::EPSILON) - 1e-6
+}
+
 pub(super) fn text_normalization(
     lengths: Option<LengthSource<'_>>,
     params: super::Bm25Params,
@@ -2488,7 +2492,7 @@ impl<'a> MaxScoreExecutor<'a> {
     /// scores exceed a few units.
     fn pruning_threshold(&self) -> f32 {
         let threshold = self.collector.threshold() * self.inv_heap_factor;
-        threshold - threshold.abs() * (4.0 * self.cursors.len() as f32 * f32::EPSILON) - 1e-6
+        conservative_threshold(threshold, self.cursors.len())
     }
 
     pub(crate) fn with_document_map(

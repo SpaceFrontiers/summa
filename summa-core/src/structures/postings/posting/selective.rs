@@ -70,6 +70,7 @@ struct SelectedBlock {
     last: u32,
     payload: Range<u64>,
     rows: Range<usize>,
+    whole: bool,
 }
 
 impl SelectedBlock {
@@ -95,16 +96,17 @@ impl SelectedBlock {
     }
 }
 
-/// Return frequencies at the supplied sorted, unique document IDs. A missing
-/// frequency is a membership miss. A missing vector requests the full reader.
+/// Return sorted matches at the supplied document IDs plus every posting
+/// in blocks that may compete independently. None requests a full read.
 pub(super) async fn probe(
     file: &FileHandle,
     df: u32,
     candidates: &[u32],
+    competitive: Option<&(dyn Fn(u32, u32) -> bool + Sync)>,
     integrity: &super::reader::PostingIntegrity,
-) -> io::Result<Option<Vec<Option<u32>>>> {
+) -> io::Result<Option<Vec<(u32, u32)>>> {
     let len = file.len();
-    if len < MIN_EXTENT_BYTES {
+    if len < MIN_EXTENT_BYTES || !file.prefer_ranges(0, 1, 3) {
         return Ok(None);
     }
     let file_len =
@@ -124,27 +126,66 @@ pub(super) async fn probe(
         return Ok(None);
     }
 
-    let l1_range = footer.l1_start() as u64..footer.l1_end() as u64;
-    let budget = (len / 4).min(MAX_PROBE_BYTES);
-    let Some(budget) = budget.checked_sub(FOOTER_SIZE as u64 + l1_range.end - l1_range.start)
-    else {
+    let ranked = competitive.is_some();
+    if ranked && !footer.l1_bounds {
+        return Ok(None);
+    }
+    let l1_end = if ranked {
+        footer.l1_bounds_end()
+    } else {
+        footer.l1_end()
+    };
+    let l1_range = footer.l1_start() as u64..l1_end as u64;
+    let metadata = FOOTER_SIZE as u64 + (l1_range.end - l1_range.start);
+    let Some(budget) = (len / 4).min(MAX_PROBE_BYTES).checked_sub(metadata) else {
         return Ok(None);
     };
-    let l1 = super::GroupWords::borrowed(file.read_bytes_range(l1_range).await?);
-
+    let raw = file.read_bytes_range(l1_range).await?;
+    let split = footer.l1_end() - footer.l1_start();
+    let l1 = super::GroupWords::borrowed(raw.slice(0..split));
+    let may_win = |word| {
+        competitive.is_some_and(|predicate| {
+            let (tf, len) = super::unpack_bounds(word);
+            let tf = if tf == u16::MAX as u32 {
+                tf.max(footer.max_tf)
+            } else {
+                tf
+            };
+            predicate(tf, len)
+        })
+    };
     let mut groups = Vec::new();
     let mut directories = ReadPlan::default();
     let mut row = 0;
-    while row < candidates.len() {
-        let group_index = l1
-            .words()
-            .partition_point(|word| u32::from_le_bytes(*word) < candidates[row]);
+    let mut group_index = 0;
+    while group_index < footer.l1_count {
+        if !ranked {
+            let Some(&doc) = candidates.get(row) else {
+                break;
+            };
+            group_index = l1
+                .words()
+                .partition_point(|word| u32::from_le_bytes(*word) < doc);
+        }
         let Some(last) = l1.get(group_index) else {
             break;
         };
         let end = row + candidates[row..].partition_point(|&doc| doc <= last);
-        if end == row || last == TERMINATED {
+        if last == TERMINATED || (group_index > 0 && l1.get(group_index - 1) >= Some(last)) {
             return Err(invalid("invalid selected posting L1 boundary"));
+        }
+        if end == row {
+            if !ranked {
+                return Err(invalid("invalid posting L1 order"));
+            }
+            let pos = split + group_index * 4;
+            if !may_win(u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap())) {
+                group_index += 1;
+                continue;
+            }
+        }
+        if groups.len() >= 512 {
+            return Ok(None);
         }
         let first_block = group_index * L1_INTERVAL;
         let group = Group {
@@ -155,9 +196,12 @@ pub(super) async fn probe(
         };
         directories.add(group.directory_range(&footer), DIRECTORY_GAP);
         groups.push(group);
+        group_index += 1;
         row = end;
     }
-    if !directories.fits(budget) {
+    if !directories.fits(budget)
+        || !file.prefer_ranges(metadata + directories.bytes, directories.ranges.len(), 3)
+    {
         return Ok(None);
     }
     let directory_bytes = file.read_bytes_ranges(&directories.ranges).await?;
@@ -168,7 +212,7 @@ pub(super) async fn probe(
         let mut previous_last = group.previous_last;
         let mut row = group.rows.start;
         for (local, index) in group.blocks.clone().enumerate() {
-            let (first, last, start, _) = read_l0(directory, local);
+            let (first, last, start, word) = read_l0(directory, local);
             let end = if index + 1 == footer.l0_count {
                 footer.stream_len as u64
             } else {
@@ -189,7 +233,11 @@ pub(super) async fn probe(
             let rows = &candidates[row..group.rows.end];
             let matched_start = row + rows.partition_point(|&doc| doc < first);
             let matched_end = row + rows.partition_point(|&doc| doc <= last);
-            if matched_start < matched_end {
+            let whole = may_win(word);
+            if whole || matched_start < matched_end {
+                if blocks.len() >= 512 {
+                    return Ok(None);
+                }
                 let payload = start..end;
                 if blocks
                     .last()
@@ -204,16 +252,26 @@ pub(super) async fn probe(
                     last,
                     payload,
                     rows: matched_start..matched_end,
+                    whole,
                 });
             }
             row = matched_end;
         }
     }
-    if !payloads.fits(budget - directories.bytes) {
+    if !payloads.fits(budget - directories.bytes)
+        || !file.prefer_ranges(
+            metadata + directories.bytes + payloads.bytes,
+            payloads.ranges.len(),
+            2 + directories
+                .ranges
+                .len()
+                .div_ceil(FileHandle::MAX_BATCH_CONCURRENCY),
+        )
+    {
         return Ok(None);
     }
     let payload_bytes = file.read_bytes_ranges(&payloads.ranges).await?;
-    let mut frequencies = vec![None; candidates.len()];
+    let mut frequencies = Vec::with_capacity(candidates.len());
     let mut block_docs = Vec::with_capacity(BLOCK_SIZE);
     let mut block_tfs = Vec::with_capacity(BLOCK_SIZE);
     for block in blocks {
@@ -223,9 +281,13 @@ pub(super) async fn probe(
             .inspect_err(|_| {
                 integrity.record(block.index);
             })?;
+        if block.whole {
+            frequencies.extend(block_docs.iter().copied().zip(block_tfs.iter().copied()));
+            continue;
+        }
         for row in block.rows {
             if let Ok(position) = block_docs.binary_search(&candidates[row]) {
-                frequencies[row] = Some(block_tfs[position]);
+                frequencies.push((candidates[row], block_tfs[position]));
             }
         }
     }
