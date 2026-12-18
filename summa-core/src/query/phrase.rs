@@ -1,6 +1,7 @@
 //! Phrase query - matches documents containing terms in consecutive positions
 
 mod competitive;
+mod remote;
 mod seed;
 use competitive::CompetitiveLengths;
 
@@ -365,15 +366,18 @@ fn word_pair_query(
     reader: &SegmentReader,
     field: Field,
     terms: &[Vec<u8>],
-    words: &[Option<BlockPostingList>],
+    frequencies: [u32; 2],
     pair: Vec<u8>,
     stats: Option<&Arc<GlobalStats>>,
 ) -> Option<super::TermQuery> {
     let mut avg_len = reader.avg_field_len(field);
     let mut idf = 0.0;
-    for (postings, term) in words.iter().zip(terms) {
+    for (df, term) in frequencies.into_iter().zip(terms) {
+        if df == 0 {
+            return None;
+        }
         let (term_idf, length) =
-            super::term::compute_term_idf(postings.as_ref()?, field, reader, stats, term);
+            super::term::compute_term_idf_from_df(df, field, reader, stats, term);
         idf += term_idf;
         avg_len = length;
     }
@@ -572,14 +576,14 @@ impl Query for PhraseQuery {
                 && let Some(pair) = query.word_pair(reader)
             {
                 let (first, second) = futures::join!(
-                    reader.get_postings(field, &terms[0]),
-                    reader.get_postings(field, &terms[1])
+                    reader.text_doc_freq(field, &terms[0]),
+                    reader.text_doc_freq(field, &terms[1])
                 );
                 return match word_pair_query(
                     reader,
                     field,
                     &terms,
-                    &[first?, second?],
+                    [first?, second?],
                     pair,
                     stats.as_ref(),
                 ) {
@@ -588,18 +592,9 @@ impl Query for PhraseQuery {
                 };
             }
 
-            // Fetch postings + positions in parallel per term via futures::join!
-            let mut term_data = Vec::with_capacity(terms.len());
-            for term in &terms {
-                let (postings, positions) = futures::join!(
-                    reader.get_postings(field, term),
-                    reader.get_positions(field, term)
-                );
-                match (postings?, positions?) {
-                    (Some(p), Some(pos)) => term_data.push((p, pos)),
-                    _ => return Ok(Box::new(EmptyScorer) as Box<dyn Scorer + 'a>),
-                }
-            }
+            let Some(term_data) = remote::load(reader, field, &terms, &options).await? else {
+                return Ok(Box::new(EmptyScorer) as Box<dyn Scorer + 'a>);
+            };
 
             let scorer = prepare_phrase_scorer(
                 reader,
@@ -650,11 +645,11 @@ impl Query for PhraseQuery {
             && let Some(pair) = self.word_pair(reader)
         {
             let words = [
-                reader.get_postings_sync(self.field, &self.terms[0])?,
-                reader.get_postings_sync(self.field, &self.terms[1])?,
+                reader.text_doc_freq_sync(self.field, &self.terms[0])?,
+                reader.text_doc_freq_sync(self.field, &self.terms[1])?,
             ];
             let stats = self.global_stats.as_ref().or(options.global_stats.as_ref());
-            return match word_pair_query(reader, self.field, &self.terms, &words, pair, stats) {
+            return match word_pair_query(reader, self.field, &self.terms, words, pair, stats) {
                 Some(pair) => pair.scorer_sync_with_options(reader, limit, options),
                 None => Ok(Box::new(EmptyScorer) as Box<dyn Scorer + 'a>),
             };
@@ -792,10 +787,11 @@ impl Query for PhraseQuery {
             // Estimate based on minimum posting list size
             let mut min_count = u32::MAX;
             for term in &terms {
-                match reader.get_postings(field, term).await? {
-                    Some(list) => min_count = min_count.min(list.doc_count()),
-                    None => return Ok(0),
+                let df = reader.text_doc_freq(field, term).await?;
+                if df == 0 {
+                    return Ok(0);
                 }
+                min_count = min_count.min(df);
             }
 
             // Phrase matching will typically match fewer docs than the minimum

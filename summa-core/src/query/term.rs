@@ -138,6 +138,16 @@ pub(super) fn compute_term_idf(
     global_stats: Option<&Arc<GlobalStats>>,
     term: &[u8],
 ) -> (f32, f32) {
+    compute_term_idf_from_df(posting_list.doc_count(), field, reader, global_stats, term)
+}
+
+pub(super) fn compute_term_idf_from_df(
+    doc_freq: u32,
+    field: Field,
+    reader: &SegmentReader,
+    global_stats: Option<&Arc<GlobalStats>>,
+    term: &[u8],
+) -> (f32, f32) {
     if let Some(stats) = global_stats {
         let term_str = String::from_utf8_lossy(term);
         let global_idf = stats.text_idf(field, &term_str);
@@ -146,7 +156,7 @@ pub(super) fn compute_term_idf(
         }
     }
     let num_docs = reader.text_corpus_size(field);
-    let doc_freq = posting_list.doc_count() as f32;
+    let doc_freq = doc_freq as f32;
     (
         super::bm25_idf(doc_freq, num_docs),
         reader.avg_field_len(field),

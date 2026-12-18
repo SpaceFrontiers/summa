@@ -3988,6 +3988,19 @@ impl SegmentReader {
         field: Field,
         term: &[u8],
     ) -> Result<Option<crate::structures::TermPositions>> {
+        self.positions_for_candidates(field, term, &[]).await
+    }
+
+    pub(crate) fn has_lazy_positions(&self) -> bool {
+        self.postings.positions_file().is_some_and(|h| !h.is_sync())
+    }
+
+    pub(crate) async fn positions_for_candidates(
+        &self,
+        field: Field,
+        term: &[u8],
+        spans: &[(u64, u32)],
+    ) -> Result<Option<crate::structures::TermPositions>> {
         // Get positions handle
         let handle = match self.postings.positions_file() {
             Some(h) => h,
@@ -4015,6 +4028,13 @@ impl SegmentReader {
         // the term dictionary. Direct `offset + length` can wrap in release
         // builds and alias an unrelated range.
         let range = checked_file_range(offset, length, handle.len(), "position list")?;
+        if !spans.is_empty()
+            && let Some(stream) =
+                crate::structures::TermPositions::selected(&handle.slice(range.clone()), spans)
+                    .await?
+        {
+            return Ok(Some(stream));
+        }
         // Zero-copy on mmap directories: a v2 stream is decoded per block
         // on demand, only for the documents a scorer asks about.
         Ok(Some(self.postings.read_positions(range).await?))

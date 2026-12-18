@@ -2545,6 +2545,12 @@ impl<'a> MaxScoreExecutor<'a> {
     /// windows, the single ratio-bounded text cursor, text windows, or the
     /// document-at-a-time loop for sparse cursors.
     fn dispatch_sync(&mut self) -> crate::Result<Vec<ScoredDoc>> {
+        log::debug!(
+            "MaxScoreExecutor: field={} terms={} required_all={}",
+            self.metric_field,
+            self.cursors.len(),
+            self.all_required
+        );
         if self.all_required {
             self.execute_conjunction()
         } else if self.required_mask != 0 {
