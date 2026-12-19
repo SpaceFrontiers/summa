@@ -1245,7 +1245,9 @@ pub async fn load_chunk_maps_file<D: Directory>(
     dir: &D,
     files: &SegmentFiles,
     schema: &Schema,
-    #[cfg(target_arch = "wasm32")] remote: Option<&crate::segment::SegmentMeta>,
+    #[cfg(any(target_arch = "wasm32", feature = "native-remote"))] remote: Option<
+        &crate::segment::SegmentMeta,
+    >,
 ) -> Result<crate::segment::chunk_map::ChunkMapFile> {
     if !schema
         .fields()
@@ -1253,7 +1255,7 @@ pub async fn load_chunk_maps_file<D: Directory>(
     {
         return Ok(Default::default());
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
     if let Some(meta) = remote {
         let fields = || {
             schema

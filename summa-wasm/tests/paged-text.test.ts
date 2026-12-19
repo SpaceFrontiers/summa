@@ -185,3 +185,43 @@ test("byte norms use the eager decoder and reject invalid codes", async () => {
 	await storage.write(path, bytes);
 	await expect(new RemoteIndex(url).load()).rejects.toBeDefined();
 });
+
+test("immutable first pages preserve exact scores and reject stale or damaged rows", async () => {
+	await init();
+	const storage = new InMemoryFS();
+	const local = await LocalIndex.withStorage(
+		storage,
+		"index docs { field body: text<simple> [indexed<positions>, stored] }",
+	);
+	for (let i = 0; i < 2; i++) {
+		await local.addDocuments(Array.from({ length: 23 }, (_, j) => ({
+			body: "common term" + " extra".repeat(j % 4),
+		})));
+		await local.commit();
+	}
+	const { reads } = serve(storage);
+	const index = new RemoteIndex(url);
+	index.set_compact_metadata(true);
+	await index.load();
+	index.set_norm_retention(0);
+	const generation = new Uint8Array(32).fill(5);
+	const row = await index.precompute_first_page("common", generation);
+	expect(row.length).toBe(233);
+	expect(index.cache_stats().norm_bytes).toBe(0);
+	expect(index.first_page_term("Common")).toBe("common");
+	for (const q of ["common AND term", '"common term"', "body:common", ""]) {
+		expect(index.first_page_term(q)).toBeUndefined();
+	}
+	for (const n of [1, 7, 20]) {
+		const expected = await index.search("common", n);
+		reads.length = 0;
+		expect(index.read_first_page("Common", n, generation, row)).toEqual(expected);
+		expect(reads).toEqual([]);
+	}
+	expect(() => index.read_first_page("term", 20, generation, row)).toThrow();
+	expect(() => index.read_first_page("common", 21, generation, row)).toThrow();
+	expect(() => index.read_first_page("common", 20, generation, row.slice(1))).toThrow();
+	expect(() => index.read_first_page("common", 20, new Uint8Array(32), row)).toThrow();
+	row[232] ^= 1;
+	expect(() => index.read_first_page("common", 1, generation, row)).toThrow();
+});

@@ -269,31 +269,7 @@ impl BloomFilter {
     /// Unlike `from_owned_bytes`, this copies data into a `Vec<u64>` so that
     /// `insert()` works. Used by the primary-key bloom cache.
     pub fn from_bytes_mutable(data: &[u8]) -> io::Result<Self> {
-        if data.len() < BLOOM_FILTER_HEADER_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Bloom filter data too short",
-            ));
-        }
-        let num_bits = usize::try_from(u64::from_le_bytes(data[0..8].try_into().unwrap()))
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Bloom filter bit count exceeds addressable memory",
-                )
-            })?;
-        let num_hashes = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
-        let num_words = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
-
-        validate_bloom_header(data.len(), num_bits, num_hashes, num_words)?;
-        let expected_len = BLOOM_FILTER_HEADER_SIZE + num_words * 8;
-        if data.len() != expected_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Bloom filter data truncated",
-            ));
-        }
-
+        let (num_bits, num_hashes, num_words) = Self::dimensions(data, data.len())?;
         let mut vec = vec![0u64; num_words];
         for (i, v) in vec.iter_mut().enumerate() {
             let off = BLOOM_FILTER_HEADER_SIZE + i * 8;
@@ -309,31 +285,7 @@ impl BloomFilter {
 
     /// Create from serialized OwnedBytes (zero-copy for mmap)
     pub fn from_owned_bytes(data: OwnedBytes) -> io::Result<Self> {
-        if data.len() < BLOOM_FILTER_HEADER_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Bloom filter data too short",
-            ));
-        }
-        let d = data.as_slice();
-        let num_bits =
-            usize::try_from(u64::from_le_bytes(d[0..8].try_into().unwrap())).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Bloom filter bit count exceeds addressable memory",
-                )
-            })?;
-        let num_hashes = u32::from_le_bytes(d[8..12].try_into().unwrap()) as usize;
-        let num_words = u32::from_le_bytes(d[12..16].try_into().unwrap()) as usize;
-
-        validate_bloom_header(d.len(), num_bits, num_hashes, num_words)?;
-        let expected_len = BLOOM_FILTER_HEADER_SIZE + num_words * 8;
-        if d.len() != expected_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Bloom filter data truncated",
-            ));
-        }
+        let (num_bits, num_hashes, num_words) = Self::dimensions(data.as_slice(), data.len())?;
 
         // Slice past the header to get raw u64 LE words (zero-copy).
         let bits_bytes =
@@ -344,6 +296,35 @@ impl BloomFilter {
             num_bits,
             num_hashes,
         })
+    }
+
+    fn dimensions(d: &[u8], serialized_len: usize) -> io::Result<(usize, usize, usize)> {
+        if d.len() < BLOOM_FILTER_HEADER_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Bloom filter data too short",
+            ));
+        }
+        let num_bits =
+            usize::try_from(u64::from_le_bytes(d[0..8].try_into().unwrap())).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Bloom filter bit count exceeds addressable memory",
+                )
+            })?;
+        let num_hashes = u32::from_le_bytes(d[8..12].try_into().unwrap()) as usize;
+        let num_words = u32::from_le_bytes(d[12..16].try_into().unwrap()) as usize;
+
+        validate_bloom_header(serialized_len, num_bits, num_hashes, num_words)?;
+        let expected_len = BLOOM_FILTER_HEADER_SIZE + num_words * 8;
+        if serialized_len != expected_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Bloom filter data truncated",
+            ));
+        }
+
+        Ok((num_bits, num_hashes, num_words))
     }
 
     /// Serialized header + word bytes.
@@ -1877,11 +1858,20 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
         cache_blocks: usize,
         cache_budget_bytes: Option<usize>,
     ) -> io::Result<Self> {
+        Self::open_with_metadata_policy(file_handle, cache_blocks, cache_budget_bytes, false).await
+    }
+
+    pub(crate) async fn open_with_metadata_policy(
+        file_handle: FileHandle,
+        cache_blocks: usize,
+        cache_budget_bytes: Option<usize>,
+        compact: bool,
+    ) -> io::Result<Self> {
         let cache = ReaderBlockCache::Local(RwLock::new(BlockCache::new(
             cache_blocks,
             cache_budget_bytes,
         )));
-        Self::open_with_block_cache(file_handle, cache).await
+        Self::open_with_block_cache(file_handle, cache, compact).await
     }
 
     /// Open against a process-wide decoded-block cache. Readers of the same
@@ -1893,12 +1883,13 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
         namespace: BlockCacheNamespace,
     ) -> io::Result<Self> {
         let cache = ReaderBlockCache::shared(cache, namespace);
-        Self::open_with_block_cache(file_handle, cache).await
+        Self::open_with_block_cache(file_handle, cache, false).await
     }
 
     async fn open_with_block_cache(
         file_handle: FileHandle,
         cache: ReaderBlockCache,
+        compact: bool,
     ) -> io::Result<Self> {
         let file_len = file_handle.len();
         if file_len < 37 {
@@ -1967,7 +1958,41 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
         } else {
             footer_start
         };
-        let index_bytes = file_handle.read_bytes_range(index_start..index_end).await?;
+        // Fetch the adjacent filter header with the block directory. On a
+        // remote browser handle a large optional negative-lookup accelerator
+        // costs more than many exact block reads. Keep small filters inline.
+        const INLINE_BLOOM: u64 = 16 * 1024;
+        let bloom_end = if dict_offset != 0 {
+            dict_offset
+        } else {
+            footer_start
+        };
+        let bloom_len = bloom_end - index_end;
+        let remote = compact && !file_handle.is_sync();
+        let prefix = if bloom_offset == 0 {
+            0
+        } else if remote && bloom_len <= INLINE_BLOOM {
+            bloom_len
+        } else {
+            let header = BloomFilter::SERIALIZED_HEADER_SIZE as u64;
+            if bloom_len < header {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "bloom filter header is truncated",
+                ));
+            }
+            header
+        };
+        let directory = file_handle
+            .read_bytes_range(index_start..index_end + prefix)
+            .await?;
+        let split = directory
+            .len()
+            .checked_sub(prefix as usize)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "truncated block directory")
+            })?;
+        let index_bytes = directory.slice(0..split);
 
         // Parse block index (length-prefixed FST or mmap index)
         let mut idx_reader = index_bytes.as_slice();
@@ -2011,51 +2036,30 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
             ));
         }
 
-        // Load bloom filter if present
-        let bloom_filter = if bloom_offset > 0 {
-            let bloom_start = bloom_offset;
-            let bloom_end = if dict_offset != 0 {
-                dict_offset
-            } else {
-                footer_start
-            };
-            // Read the canonical header first to determine the payload size.
-            let header_size = BloomFilter::SERIALIZED_HEADER_SIZE as u64;
-            let bloom_header_end = bloom_start.checked_add(header_size).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "bloom filter range overflow")
-            })?;
-            if bloom_header_end > bloom_end {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "bloom filter header is truncated",
-                ));
-            }
-            let bloom_header = file_handle
-                .read_bytes_range(bloom_start..bloom_header_end)
-                .await?;
-            let num_words = u32::from_le_bytes([
-                bloom_header[12],
-                bloom_header[13],
-                bloom_header[14],
-                bloom_header[15],
-            ]) as u64;
-            let bloom_size = num_words
-                .checked_mul(8)
-                .and_then(|bytes| bytes.checked_add(header_size))
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "bloom filter size overflow")
-                })?;
-            let actual_bloom_size = bloom_end - bloom_start;
-            if bloom_size != actual_bloom_size {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "bloom filter length is inconsistent",
-                ));
-            }
-            let bloom_data = file_handle.read_bytes_range(bloom_start..bloom_end).await?;
-            Some(BloomFilter::from_owned_bytes(bloom_data)?)
-        } else {
+        let bloom_filter = if bloom_offset == 0 {
             None
+        } else if prefix == bloom_len {
+            Some(BloomFilter::from_owned_bytes(
+                directory.slice(split..directory.len()),
+            )?)
+        } else {
+            let size = usize::try_from(bloom_len).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "bloom filter exceeds address space",
+                )
+            })?;
+            BloomFilter::dimensions(&directory.as_slice()[split..], size)?;
+            if remote {
+                // None always goes through the exact block index, including
+                // for multi-key lookup. A read failure still fails the query.
+                None
+            } else {
+                let data = file_handle
+                    .read_bytes_range(bloom_offset..bloom_end)
+                    .await?;
+                Some(BloomFilter::from_owned_bytes(data)?)
+            }
         };
 
         // Load dictionary if present
@@ -3137,6 +3141,34 @@ mod tests {
             "False positive rate {} is too high",
             fp_rate
         );
+    }
+
+    #[tokio::test]
+    async fn compact_bloom_skips_only_large_payloads_and_checks_header() {
+        let open = |bytes: Vec<u8>| {
+            let data = OwnedBytes::new(bytes);
+            let handle = FileHandle::lazy(
+                data.len() as u64,
+                Arc::new(move |range| {
+                    let data = data.slice(range.start as usize..range.end as usize);
+                    Box::pin(async move { Ok(data) })
+                }),
+            );
+            AsyncSSTableReader::<u64>::open_with_metadata_policy(handle, 8, None, true)
+        };
+        for size in [100, 40_000] {
+            let (mut bytes, keys) = keyed_table(size);
+            let reader = open(bytes.clone()).await.unwrap();
+            assert_eq!(reader.bloom_filter.is_some(), size == 100);
+            assert_eq!(
+                reader.get_batch(&[&keys[2], b"absent"]).await.unwrap(),
+                [Some(2), None]
+            );
+            let footer = &bytes[bytes.len() - 37..];
+            let offset = u64::from_le_bytes(footer[16..24].try_into().unwrap()) as usize;
+            bytes[offset..offset + 8].fill(0);
+            assert!(open(bytes).await.is_err());
+        }
     }
 
     #[tokio::test]

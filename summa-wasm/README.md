@@ -161,3 +161,34 @@ publishable package. For a browser UI, see [summa-web](../summa-web/README.md).
 ## Paged HTTP text search
 
 `RemoteIndex` automatically fetches plain U16 text lengths on demand for both `load()` and `load_with_idb_cache()`. Use an immutable base URL with HEAD and byte-range support. Text, offset and structured queries use the same scoring path. Chunked fields, byte norms and reordered maps keep their complete map reader. See the [paging design](../docs/paged-text-wasm.md) for request sizes, retries and memory limits.
+
+## Optional remote accelerators
+
+Call `index.set_compact_metadata(true)` before loading an immutable index
+to probe for compact stored-document directories and skip large Bloom
+payloads. After loading, `index.set_norm_retention(bytes)` caps idle scoring
+pages. Inspect `index.cache_stats().norm_bytes` separately from slice bytes.
+
+For a small set of common words, a publisher can rank the first 20 hits
+once using the exact browser build. Supply a Uint8Array of 32 bytes that
+identifies the immutable index and scorer. Publish the rows and lookup
+keys together with that generation. The core method
+`Searcher::first_page_terms` selects keys by document frequency.
+
+```js
+// At publication, for a term that normalizes to itself
+const row = await index.precompute_first_page("common", generation);
+
+// In the reader, load one authenticated row for an eligible query
+async function search(query, limit, offset) {
+  const key = index.first_page_term(query);
+  if (offset === 0 && limit >= 1 && limit <= 20 && key && keys.has(key)) {
+    const bytes = await fetchVerifiedRow(key);
+    return index.read_first_page(query, limit, generation, bytes);
+  }
+  return index.search_offset(query, limit, offset);
+}
+```
+
+A mismatched term, generation, segment map or damaged row throws. The
+[format contract](../docs/posting-codecs.md) describes limits and fallback.

@@ -14,6 +14,7 @@ description = "Core async search engine library with WASM support"
 readme = "README.md"
 
 [dependencies]
+sha2 = "0.11"
 exmex = "0.21"
 tokio = { workspace = true, optional = true }
 async-trait = { workspace = true }
@@ -106,6 +107,7 @@ fst-index = ["dep:fst"]
 # option; embeds the dictionaries (about 200 MB in the binary).
 cjk-dict = ["dep:lindera"]
 wasm = ["fst-index", "dep:tokenizers"]
+native-remote = []
 http = ["dep:reqwest", "dep:instant"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.reqwest]

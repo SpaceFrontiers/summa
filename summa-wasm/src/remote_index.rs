@@ -16,6 +16,7 @@ pub type CachedHttpDirectory = SliceCachingDirectory<HttpDirectory>;
 #[wasm_bindgen]
 pub struct RemoteIndex {
     base_url: String,
+    compact_metadata: bool,
     cache_size: usize,
     searcher: Option<Searcher<CachedHttpDirectory>>,
     directory: Option<Arc<CachedHttpDirectory>>,
@@ -28,6 +29,7 @@ impl RemoteIndex {
     pub fn new(base_url: String) -> Self {
         Self {
             base_url,
+            compact_metadata: false,
             cache_size: DEFAULT_CACHE_SIZE,
             searcher: None,
             directory: None,
@@ -39,10 +41,20 @@ impl RemoteIndex {
     pub fn with_cache_size(base_url: String, cache_size: usize) -> Self {
         Self {
             base_url,
+            compact_metadata: false,
             cache_size,
             searcher: None,
             directory: None,
         }
+    }
+
+    /// Before loading, opt into .sdir probes and bounded Bloom downloads.
+    pub fn set_compact_metadata(&mut self, enabled: bool) -> Result<(), JsValue> {
+        if self.searcher.is_some() {
+            return Err("Index already loaded".into());
+        }
+        self.compact_metadata = enabled;
+        Ok(())
     }
 
     /// Load index from URL using summa-core Index with slice caching
@@ -51,9 +63,7 @@ impl RemoteIndex {
     /// to prefill the cache with hot data, reducing cold-start latency.
     #[wasm_bindgen]
     pub async fn load(&mut self) -> Result<(), JsValue> {
-        // Create HTTP directory and wrap with slice caching
-        let http_dir = HttpDirectory::new(&self.base_url);
-        let cached_dir = SliceCachingDirectory::new(http_dir, self.cache_size).with_range_reads();
+        let cached_dir = self.new_directory();
 
         // Try to load slice cache file to prefill the cache
         let cache_url = format!(
@@ -81,9 +91,7 @@ impl RemoteIndex {
     /// reducing network requests on page refresh.
     #[wasm_bindgen]
     pub async fn load_with_idb_cache(&mut self) -> Result<(), JsValue> {
-        // Create HTTP directory and wrap with slice caching
-        let http_dir = HttpDirectory::new(&self.base_url);
-        let cached_dir = SliceCachingDirectory::new(http_dir, self.cache_size).with_range_reads();
+        let cached_dir = self.new_directory();
 
         // First, try to restore cache from IndexedDB (accumulated from previous sessions)
         let idb_key = cache_key(&self.base_url);
@@ -116,6 +124,15 @@ impl RemoteIndex {
         Ok(())
     }
 
+    /// Cap the idle document length cache of the loaded snapshot.
+    pub fn set_norm_retention(&mut self, bytes: usize) -> Result<(), JsValue> {
+        self.searcher
+            .as_mut()
+            .ok_or("Index not loaded")?
+            .set_norm_retention(bytes);
+        Ok(())
+    }
+
     /// Get cache statistics
     #[wasm_bindgen]
     pub fn cache_stats(&self) -> JsValue {
@@ -123,6 +140,7 @@ impl RemoteIndex {
         struct CacheStatsJs {
             total_bytes: usize,
             max_bytes: usize,
+            norm_bytes: usize,
             total_slices: usize,
             files_cached: usize,
         }
@@ -132,6 +150,7 @@ impl RemoteIndex {
             let js_stats = CacheStatsJs {
                 total_bytes: stats.total_bytes,
                 max_bytes: stats.max_bytes,
+                norm_bytes: self.searcher.as_ref().map_or(0, Searcher::norm_cache_bytes),
                 total_slices: stats.total_slices,
                 files_cached: stats.files_cached,
             };
@@ -179,6 +198,44 @@ impl RemoteIndex {
     #[wasm_bindgen]
     pub fn field_names(&self) -> JsValue {
         crate::searcher::field_names(self.searcher.as_ref().map(Searcher::schema))
+    }
+
+    /// Return the normalized first-page lookup key, or undefined for normal search.
+    pub fn first_page_term(&self, query: &str) -> Option<String> {
+        self.searcher.as_ref()?.first_page_term(query)
+    }
+
+    /// Run the standard scorer once and return a portable 233-byte top-20 row.
+    pub async fn precompute_first_page(
+        &self,
+        query: &str,
+        generation: &[u8],
+    ) -> Result<Vec<u8>, JsValue> {
+        self.searcher
+            .as_ref()
+            .ok_or("Index not loaded")?
+            .precompute_first_page(query, generation)
+            .await
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Decode a verified first page without reading postings. Only for offset zero.
+    pub fn read_first_page(
+        &self,
+        query: &str,
+        limit: usize,
+        generation: &[u8],
+        row: &[u8],
+    ) -> Result<JsValue, JsValue> {
+        let response = self
+            .searcher
+            .as_ref()
+            .ok_or("Index not loaded")?
+            .read_first_page(query, limit, generation, row)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        response
+            .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Search the index
@@ -381,5 +438,18 @@ impl RemoteIndex {
     pub async fn clear_idb_cache(&self) -> Result<(), JsValue> {
         let key = cache_key(&self.base_url);
         idb_delete(&key).await
+    }
+}
+
+impl RemoteIndex {
+    fn new_directory(&self) -> CachedHttpDirectory {
+        let directory =
+            SliceCachingDirectory::new(HttpDirectory::new(&self.base_url), self.cache_size)
+                .with_range_reads();
+        if self.compact_metadata {
+            directory.with_compact_metadata()
+        } else {
+            directory
+        }
     }
 }

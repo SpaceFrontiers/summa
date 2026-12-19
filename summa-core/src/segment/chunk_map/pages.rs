@@ -2,8 +2,11 @@
 use super::*;
 use crate::directories::FileHandle;
 use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
+    cell::Cell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    },
 };
 
 const PAGE: usize = 16 * 1024;
@@ -37,16 +40,32 @@ struct Page {
 pub(super) struct Pages {
     handle: FileHandle,
     pub(super) avg_len: f32,
-    faulted: Cell<bool>,
-    resident: Cell<usize>,
-    pages: RefCell<Vec<Page>>,
+    faulted: AtomicBool,
+    resident: AtomicUsize,
+    pages: parking_lot::Mutex<Vec<Page>>,
 }
 
 impl Pages {
     #[inline]
     pub(super) fn length(&self, doc: u32) -> u32 {
+        self.lookup(doc, &mut self.pages.lock())
+    }
+
+    pub(super) fn gather(&self, ids: &[u32], out: &mut [u32], num_docs: u32) {
+        // Take one lock per decoded posting batch, not per document.
+        let mut pages = self.pages.lock();
+        for (&id, value) in ids.iter().zip(out) {
+            *value = if id < num_docs {
+                self.lookup(id, &mut pages)
+            } else {
+                0
+            };
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, doc: u32, pages: &mut [Page]) -> u32 {
         let offset = doc as usize * 2;
-        let mut pages = self.pages.borrow_mut();
         let page = &mut pages[offset / PAGE];
         if let Some(bytes) = &page.data {
             let i = offset % PAGE;
@@ -54,7 +73,7 @@ impl Pages {
         } else {
             assert!(REPLAYABLE.get(), "HTTP lengths require a Searcher query");
             // This pass is discarded. No scores from it may escape.
-            self.faulted.set(true);
+            self.faulted.store(true, Relaxed);
             page.missing = true;
             // A low provisional score keeps competitive pruning conservative.
             u16::MAX as u32
@@ -122,23 +141,24 @@ impl RemoteColumns<'_> {
             lengths: OwnedBytes::empty(),
             num_docs: docs,
             total_tokens,
-            remote: Some(Rc::new(Pages {
+            remote: Some(Arc::new(Pages {
                 handle: self.handle.slice(range.start as u64..range.end as u64),
                 avg_len: if with_value == 0 {
                     1.0
                 } else {
                     (total_tokens as f64 / with_value as f64) as f32
                 },
-                faulted: Cell::new(false),
-                resident: Cell::new(0),
-                pages: RefCell::new((0..count).map(|_| Page::default()).collect()),
+                faulted: AtomicBool::new(false),
+                resident: AtomicUsize::new(0),
+                pages: parking_lot::Mutex::new((0..count).map(|_| Page::default()).collect()),
             })),
         })
     }
 }
 
 pub(crate) struct NormCache {
-    columns: Vec<Rc<Pages>>,
+    columns: Vec<Arc<Pages>>,
+    keep: usize,
     scoring: futures::lock::Mutex<()>,
 }
 
@@ -155,17 +175,30 @@ impl NormCache {
             .collect();
         (!columns.is_empty()).then(|| Self {
             columns,
+            keep: KEEP_PAGES,
             scoring: futures::lock::Mutex::new(()),
         })
+    }
+
+    pub(crate) fn set_retention(&mut self, bytes: usize) {
+        self.keep = (bytes / PAGE).min(KEEP_PAGES);
+        trim(&self.columns, self.keep);
+    }
+
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.columns
+            .iter()
+            .map(|c| c.resident.load(Relaxed) * PAGE)
+            .sum()
     }
 
     pub(crate) async fn score<T, F: Future<Output = crate::Result<T>>>(
         &self,
         run: impl Fn() -> F,
     ) -> crate::Result<T> {
-        // A cancelled future drops the lock. The next owner clears outstanding misses.
         let _guard = self.scoring.lock().await;
-        begin(&self.columns);
+        // Drop before unlocking, even on error or cancellation.
+        let _cleanup = Cleanup(self);
         for attempt in 0..8 {
             let result = scoring_pass(run()).await?;
             if !fill(&self.columns, attempt).await? {
@@ -178,38 +211,44 @@ impl NormCache {
 
 // Release large working sets between queries. A failed or cancelled query
 // must never cause an unrelated query to demand its outstanding pages.
-fn begin(columns: &[Rc<Pages>]) {
-    let mut remaining = KEEP_PAGES;
+struct Cleanup<'a>(&'a NormCache);
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        trim(&self.0.columns, self.0.keep);
+    }
+}
+
+fn trim(columns: &[Arc<Pages>], mut remaining: usize) {
     for remote in columns {
-        let reset = remote.resident.get() > remaining;
-        if remote.faulted.replace(false) || reset {
-            for page in remote.pages.borrow_mut().iter_mut() {
+        let reset = remote.resident.load(Relaxed) > remaining;
+        if remote.faulted.swap(false, Relaxed) || reset {
+            for page in remote.pages.lock().iter_mut() {
                 page.missing = false;
                 if reset {
                     page.data = None;
                 }
             }
             if reset {
-                remote.resident.set(0);
+                remote.resident.store(0, Relaxed);
             }
         }
-        remaining -= remote.resident.get();
+        remaining -= remote.resident.load(Relaxed);
     }
 }
 
 // Overlap independent misses across all segments. Adjacent pages use one
 // range up to 256 KiB. FileHandle limits each batch to 8 simultaneous reads.
-async fn fill(columns: &[Rc<Pages>], attempts: usize) -> io::Result<bool> {
+async fn fill(columns: &[Arc<Pages>], attempts: usize) -> io::Result<bool> {
     let mut work = Vec::new();
     let mut budget = MAX_PAGES;
     for remote in columns {
-        if !remote.faulted.get() {
+        if !remote.faulted.load(Relaxed) {
             budget = budget
-                .checked_sub(remote.resident.get())
+                .checked_sub(remote.resident.load(Relaxed))
                 .ok_or_else(|| io::Error::other("norm budget exceeded"))?;
             continue;
         }
-        let mut pages = remote.pages.borrow_mut();
+        let mut pages = remote.pages.lock();
         // Score thresholds can expose more candidates on replay. If a
         // segment repeatedly faults, prefetch the remaining norm ranges.
         if attempts >= 2 && pages.iter().any(|p| p.missing) {
@@ -247,17 +286,17 @@ async fn fill(columns: &[Rc<Pages>], attempts: usize) -> io::Result<bool> {
             .collect();
         let responses = FileHandle::read_many(&reads).await?;
         for ((remote, start, _), bytes) in batch.iter().zip(responses) {
-            let mut pages = remote.pages.borrow_mut();
+            let mut pages = remote.pages.lock();
             for i in (0..bytes.len()).step_by(PAGE) {
                 let page = &mut pages[start + i / PAGE];
                 page.data = Some(bytes.slice(i..(i + PAGE).min(bytes.len())));
                 page.missing = false;
-                remote.resident.set(remote.resident.get() + 1);
+                remote.resident.fetch_add(1, Relaxed);
             }
         }
     }
     for (remote, _, _) in &work {
-        remote.faulted.set(false);
+        remote.faulted.store(false, Relaxed);
     }
     Ok(!work.is_empty())
 }

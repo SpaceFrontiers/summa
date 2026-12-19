@@ -660,8 +660,10 @@ pub struct SliceCachingDirectory<D: Directory> {
     shared: Arc<SliceCacheShared>,
     /// Cached file sizes (avoids HEAD requests on lazy open)
     file_sizes: Arc<RwLock<HashMap<PathBuf, u64>>>,
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
     range_reads: bool,
+    #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
+    compact_metadata: bool,
 }
 
 impl<D: Directory> SliceCachingDirectory<D> {
@@ -671,14 +673,23 @@ impl<D: Directory> SliceCachingDirectory<D> {
             inner: Arc::new(inner),
             shared: Arc::new(SliceCacheShared::new(max_bytes)),
             file_sizes: Arc::new(RwLock::new(HashMap::new())),
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
             range_reads: false,
+            #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
+            compact_metadata: false,
         }
     }
 
-    /// Use range reads for immutable browser searches. Scoring must go through
+    /// Probe for .sdir files and avoid downloading large optional Bloom filters.
+    #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
+    pub fn with_compact_metadata(mut self) -> Self {
+        self.compact_metadata = true;
+        self
+    }
+
+    /// Use range reads for immutable async searches. Scoring must go through
     /// Searcher so it can await missing pages before returning any results.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
     pub fn with_range_reads(mut self) -> Self {
         self.range_reads = true;
         self
@@ -1071,7 +1082,12 @@ impl<D: Directory> Directory for SliceCachingDirectory<D> {
         self.inner.local_path(path)
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
+    fn prefers_compact_metadata(&self) -> bool {
+        self.compact_metadata
+    }
+
+    #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
     fn prefers_range_reads(&self) -> bool {
         self.range_reads
     }
