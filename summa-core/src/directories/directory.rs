@@ -57,6 +57,18 @@ pub trait Directory: Send + Sync + 'static {
     /// emit no Directory-layer metrics, e.g. RamDirectory).
     fn set_index_label(&self, _label: &str) {}
 
+    /// Probe compact store metadata and skip large remote Bloom filters.
+    #[cfg(feature = "native-remote")]
+    fn prefers_compact_metadata(&self) -> bool {
+        false
+    }
+
+    /// Use paged reads for document lengths.
+    #[cfg(feature = "native-remote")]
+    fn prefers_range_reads(&self) -> bool {
+        false
+    }
+
     /// Resolve a directory-relative file to a native filesystem path.
     ///
     /// Local backends expose this so large, short-lived merge scratch files
@@ -106,8 +118,12 @@ pub trait Directory: 'static {
     /// No-op default; metrics are native-only but the label is harmless.
     fn set_index_label(&self, _label: &str) {}
 
-    /// Prefer bounded range reads for immutable query payloads. In-memory
-    /// and whole-file callback backends should leave this disabled.
+    /// Probe compact store metadata and skip large remote Bloom filters.
+    fn prefers_compact_metadata(&self) -> bool {
+        false
+    }
+
+    /// Use paged reads for document lengths.
     fn prefers_range_reads(&self) -> bool {
         false
     }

@@ -2030,7 +2030,7 @@ impl SegmentReader {
             },
             dir as *const D as usize,
             Arc::new(super::SharedStoreCache::new(0)),
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
             false,
         )
         .await
@@ -2046,7 +2046,7 @@ impl SegmentReader {
         term_cache: TermCachePolicy,
         cache_directory_namespace: usize,
         store_cache: Arc<super::SharedStoreCache>,
-        #[cfg(target_arch = "wasm32")] remote: bool,
+        #[cfg(any(target_arch = "wasm32", feature = "native-remote"))] remote: bool,
     ) -> Result<Self> {
         let files = SegmentFiles::new(segment_id.0);
 
@@ -2058,13 +2058,22 @@ impl SegmentReader {
 
         // Open term dictionary with lazy loading (fetches ranges on demand)
         let term_dict_handle = dir.open_lazy(&files.term_dict).await?;
+        #[cfg(not(any(target_arch = "wasm32", feature = "native-remote")))]
+        let compact_metadata = false;
+        #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
+        let compact_metadata = dir.prefers_compact_metadata();
         let term_dict = match term_cache {
             TermCachePolicy::PerSegment {
                 blocks,
                 budget_bytes,
             } => {
-                AsyncSSTableReader::open_with_cache_budget(term_dict_handle, blocks, budget_bytes)
-                    .await?
+                AsyncSSTableReader::open_with_metadata_policy(
+                    term_dict_handle,
+                    blocks,
+                    budget_bytes,
+                    compact_metadata,
+                )
+                .await?
             }
             #[cfg(feature = "native")]
             TermCachePolicy::Shared(cache) => {
@@ -2086,11 +2095,21 @@ impl SegmentReader {
 
         // Stored blocks permit async-only I/O independently of synchronous postings.
         let store_handle = dir.open_payload(&files.store).await?;
-        let store = AsyncStoreReader::open(
+        let compact = if compact_metadata {
+            match dir.open_lazy(&files.store.with_extension("sdir")).await {
+                Ok(handle) => Some(handle),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            None
+        };
+        let store = AsyncStoreReader::open_with_directory(
             store_handle,
             cache_directory_namespace,
             segment_id.0,
             store_cache,
+            compact,
         )
         .await?;
 
@@ -2123,13 +2142,13 @@ impl SegmentReader {
 
         // Load chunk maps of chunked text fields and per-document field
         // lengths (norms) from the .chunks file
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", feature = "native-remote")))]
         let remote = false;
         let chunk_file = loader::load_chunk_maps_file(
             dir,
             &files,
             &schema,
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
             remote.then_some(&meta),
         )
         .await?;

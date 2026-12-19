@@ -374,3 +374,35 @@ only aligns other terms for competitive candidates. Scratch stays bounded as in
 first-term admission. Writer, copied merge, deletion compaction, reorder,
 duplicate-position, and sloppy-phrase cases are covered by regression tests.
 measures the retained optimization; impact metadata remains opt-in.
+
+### Optional remote accelerators (2.2.10)
+
+For immutable, range-served snapshots, the asynchronous reader can use a
+compact stored-document directory alongside the original v3 store. Enable
+it explicitly before opening. An absent file falls back to v3. A malformed
+file fails the open. The little-endian SD01 layout is magic, segment ID
+(u128), block count (u32), then unsigned varints for each compressed length
+and document count. Publish it with the same integrity guarantees as the
+store. The reader validates contiguous coverage and keeps only exclusive
+document and byte ends. For remote term dictionaries, a large optional
+Bloom filter can be skipped after validating its header. Exact dictionary
+lookup remains authoritative.
+
+The native-remote feature extends the browser's paged length reader to
+async-only clients using SliceCachingDirectory::with_range_reads. Run
+queries through Searcher so a missing page triggers a replay. Idle length
+pages have a configurable budget of 0 to 32 MiB per searcher. Errors and
+cancellation release pending misses before the next query.
+
+Frequent single-term queries may opt into a precomputed top 20. Select at
+most 128 normalized terms by document frequency across at most 64 segments,
+without dropping any postings. Publish one 233-byte row per term. A row
+binds its payload to the caller's immutable generation identifier (which
+must cover the index parts and scorer), normalized query and segment map.
+The payload stores a count and 20 zero-padded little-endian triples of
+segment slot (u16), local document (u32), and exact f32 score bits.
+Authenticate the file independently. Regenerate it after any update,
+including appends and scorer changes. Use the ordinary search path when
+there is no row, the query is compound or structured, the offset is
+nonzero, or the requested limit exceeds 20. Never substitute an empty
+result for a failed range read or invalid row.

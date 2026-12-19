@@ -3,6 +3,7 @@
 //! This module provides `Searcher` for read-only search access to indexes.
 //! It can be used standalone (for wasm/read-only) or via `IndexReader` (for native).
 
+mod first_pages;
 mod hydration;
 pub use hydration::{DOCUMENT_READ_BATCH_SIZE, DocumentReadBatch};
 
@@ -106,7 +107,7 @@ pub struct Searcher<D: Directory + 'static> {
     /// PhantomData for the directory generic
     _phantom: std::marker::PhantomData<D>,
     /// The synchronous scorers of a remote query share a set of outstanding reads.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
     norms: Option<crate::segment::chunk_map::pages::NormCache>,
     /// Loaded segment readers
     segments: Vec<Arc<SegmentReader>>,
@@ -212,6 +213,8 @@ impl<D: Directory + 'static> Searcher<D> {
         Self::prepare_prefix_caches(&segments, &resources.binary_prefix_cache).await?;
 
         Ok(Self {
+            #[cfg(feature = "native-remote")]
+            norms: crate::segment::chunk_map::pages::NormCache::new(&segments),
             _snapshot: snapshot,
             _phantom: std::marker::PhantomData,
             segments,
@@ -257,6 +260,8 @@ impl<D: Directory + 'static> Searcher<D> {
         Self::prepare_prefix_caches(&segments, &resources.binary_prefix_cache).await?;
 
         Ok(Self {
+            #[cfg(feature = "native-remote")]
+            norms: crate::segment::chunk_map::pages::NormCache::new(&segments),
             _snapshot: snapshot,
             _phantom: std::marker::PhantomData,
             segments,
@@ -350,7 +355,7 @@ impl<D: Directory + 'static> Searcher<D> {
             #[cfg(feature = "native")]
             _snapshot,
             _phantom: std::marker::PhantomData,
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
             norms: crate::segment::chunk_map::pages::NormCache::new(&segments),
             segments,
             schema,
@@ -441,7 +446,7 @@ impl<D: Directory + 'static> Searcher<D> {
                     term_cache,
                     cache_directory_namespace,
                     store_cache,
-                    #[cfg(target_arch = "wasm32")]
+                    #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
                     directory.prefers_range_reads(),
                 )
                 .await
@@ -740,6 +745,22 @@ impl<D: Directory + 'static> Searcher<D> {
             total = total.saturating_add(seg.num_live_docs());
         }
         (segment_map, total)
+    }
+
+    /// Cap idle scoring pages at 0–32 MiB, rounded down to whole 16 KiB pages.
+    #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
+    pub fn set_norm_retention(&mut self, bytes: usize) {
+        if let Some(norms) = &mut self.norms {
+            norms.set_retention(bytes);
+        }
+    }
+
+    /// Resident document length bytes charged in whole pages.
+    #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
+    pub fn norm_cache_bytes(&self) -> usize {
+        self.norms
+            .as_ref()
+            .map_or(0, |norms| norms.resident_bytes())
     }
 
     /// Get total document count across all segments
@@ -1343,6 +1364,24 @@ impl<D: Directory + 'static> Searcher<D> {
         let fetch_limit = checked_search_window(limit, offset)?;
         let text_stats = self.query_text_stats(query, stats_override);
 
+        // Each replay rebuilds the global threshold, heaps and per-segment
+        // scorers. Fusion and diagnostic branches enter here independently.
+        #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
+        if let Some(norms) = &self.norms {
+            return norms
+                .score(|| {
+                    self.search_internal_async_budgeted(
+                        query,
+                        fetch_limit,
+                        offset,
+                        collect_positions,
+                        deadline,
+                        text_stats.clone(),
+                    )
+                })
+                .await;
+        }
+
         // Use rayon + block_in_place for CPU-bound scoring (sync feature required).
         // Offloads the scoring loop from tokio workers so search doesn't starve
         // other async tasks. Works for any segment count (rayon degrades gracefully
@@ -1362,24 +1401,6 @@ impl<D: Directory + 'static> Searcher<D> {
                 deadline,
                 text_stats,
             );
-        }
-
-        // Each replay rebuilds the global threshold, heaps and per-segment
-        // scorers. Fusion and diagnostic branches enter here independently.
-        #[cfg(target_arch = "wasm32")]
-        if let Some(norms) = &self.norms {
-            return norms
-                .score(|| {
-                    self.search_internal_async_budgeted(
-                        query,
-                        fetch_limit,
-                        offset,
-                        collect_positions,
-                        deadline,
-                        text_stats.clone(),
-                    )
-                })
-                .await;
         }
 
         self.run_search_cpu(self.search_internal_async_budgeted(

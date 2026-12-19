@@ -35,7 +35,7 @@ use rustc_hash::FxHashMap;
 use crate::DocId;
 use crate::directories::OwnedBytes;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
 pub(crate) mod pages;
 
 const MAGIC: u32 = 0x4B4E_4843; // "CHNK"
@@ -478,8 +478,8 @@ fn gather_lengths<const STRICT: bool>(bytes: &[u8], ids: &[u32], out: &mut [u32]
 /// mapped `.chunks` file.
 #[derive(Debug, Clone)]
 pub struct DocLengths {
-    #[cfg(target_arch = "wasm32")]
-    remote: Option<std::rc::Rc<pages::Pages>>,
+    #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
+    remote: Option<std::sync::Arc<pages::Pages>>,
     quantized: bool,
     lengths: OwnedBytes,
     num_docs: u32,
@@ -495,7 +495,7 @@ impl DocLengths {
             bytes.extend_from_slice(&len.to_le_bytes());
         }
         Self {
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
             remote: None,
             quantized: false,
             lengths: OwnedBytes::new(bytes),
@@ -514,7 +514,7 @@ impl DocLengths {
 
     /// Average length over documents that have the field (1.0 when none).
     pub fn avg_len(&self) -> f32 {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
         if let Some(remote) = &self.remote {
             return remote.avg_len;
         }
@@ -536,7 +536,7 @@ impl DocLengths {
     /// representative. Token totals retain the original unsaturated counts.
     #[inline]
     pub fn length(&self, doc_id: DocId) -> u32 {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
         if let Some(remote) = &self.remote {
             return if doc_id < self.num_docs {
                 remote.length(doc_id)
@@ -557,15 +557,9 @@ impl DocLengths {
     }
 
     pub(crate) fn gather_lengths(&self, ids: &[u32], out: &mut [u32]) {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
         if let Some(remote) = &self.remote {
-            for (&id, value) in ids.iter().zip(out) {
-                *value = if id < self.num_docs {
-                    remote.length(id)
-                } else {
-                    0
-                };
-            }
+            remote.gather(ids, out, self.num_docs);
             return;
         }
         if self.quantized {
@@ -794,7 +788,7 @@ pub fn read_chunk_maps(bytes: OwnedBytes) -> io::Result<ChunkMapFile> {
     read_sections(
         bytes,
         len,
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
         None,
     )
 }
@@ -804,7 +798,9 @@ pub fn read_chunk_maps(bytes: OwnedBytes) -> io::Result<ChunkMapFile> {
 fn read_sections(
     bytes: OwnedBytes,
     file_len: usize,
-    #[cfg(target_arch = "wasm32")] remote: Option<&pages::RemoteColumns<'_>>,
+    #[cfg(any(target_arch = "wasm32", feature = "native-remote"))] remote: Option<
+        &pages::RemoteColumns<'_>,
+    >,
 ) -> io::Result<ChunkMapFile> {
     let data = bytes.as_slice();
     if data.len() < HEADER_SIZE {
@@ -883,7 +879,7 @@ fn read_sections(
             ));
         }
         expected_offset = end;
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
         if let Some(remote) = remote {
             if kind != KIND_DOC_LENGTHS {
                 // Byte norms and document maps require full validation.
@@ -983,7 +979,7 @@ fn read_sections(
                 file.doc_lengths.insert(
                     field_id,
                     DocLengths {
-                        #[cfg(target_arch = "wasm32")]
+                        #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
                         remote: None,
                         quantized: kind == KIND_BYTE_NORMS,
                         lengths: bytes.slice(offset..end),
