@@ -85,7 +85,7 @@ and byte limits at the transport boundary.
 ### Progressive remote top-k
 
 For large immutable plain-text indexes, `Searcher::write_impact_postings`
-opts into [impact pages](posting-codecs.md#opt-in-impact-postings-imp1)
+opts into [impact pages](posting-codecs.md#opt-in-impact-postings)
 instead of the standard encoding for frequent terms. Follow the same
 private build and atomic publication steps above. Seal the ordinary
 source once. Upgrade all readers before switching generations. The
@@ -102,6 +102,24 @@ the remaining reads. Verification probes the most promising
 intervals first and uses confirmed matches to tighten the threshold.
 Subsequent reads combine nearby pages in document order, bridging at
 most 12 KiB per gap. Only selected pages contribute scores.
+
+For selective AND with at most 512 candidates from the rarest list,
+a known document has the same length across all terms of that field.
+IMP2 can skip ranked pages whose masks have no candidate length in
+common. Use resident exact values from the lead posting or length
+column. A single candidate can fetch its missing two bytes once and
+reuse them for scoring. For multiple candidates a missing value disables
+the mask. A provisional length from a pending page fault is never used
+for page selection. In both formats, equal (TF, length) keys at adjacent
+ranked page starts prove the earlier page is a single run with increasing
+IDs. Its last ID can exclude candidates on either side of a run boundary.
+
+The reader submits up to eight disjoint spans concurrently if they total
+at most 512 KiB. For larger or more fragmented selections, it keeps
+the largest gap unread and groups the other pages into at most two
+spans. Each span splits at the usual 4 MiB read limit. Residual pages
+still route by document interval. Every candidate must match an actual
+posting before it contributes to a result.
 
 For eligible exact two-token phrases, the reader intersects document
 IDs, recovers logical position cursors and checks positions in batches
