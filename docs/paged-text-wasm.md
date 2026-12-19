@@ -98,8 +98,10 @@ set the threshold. Partial OR scores give lower bounds. A page can be
 skipped when its maximum plus the other terms' maxima is strictly below
 that threshold. Equality remains eligible so ties are deterministic.
 Once one term supplies all possible winners, document intervals narrow
-the remaining reads. Two-term verification processes the most promising
+the remaining reads. Verification probes the most promising
 intervals first and uses confirmed matches to tighten the threshold.
+Subsequent reads combine nearby pages in document order, bridging at
+most 12 KiB per gap. Only selected pages contribute scores.
 
 For eligible exact two-token phrases, the reader intersects document
 IDs, recovers logical position cursors and checks positions in batches
@@ -111,7 +113,8 @@ their existing scorer.
 
 The progressive Boolean reader budgets 12 × 2²⁰ decoded rows and limits
 contiguous reads to 4 MiB. A selective residual join can request up to
-256 page ranges. Phrase selection requires the shorter list to have at
+384 ranges, each up to 512 KiB, in batches of at most eight.
+Phrase selection requires the shorter list to have at
 most 2²¹ rows and the other at most 10 × 2²⁰. Portable ordinary restoration
 limits an individual impact list to 2²³ rows. Exceeding a working budget
 returns a query error. These limits do not replace the transport's byte

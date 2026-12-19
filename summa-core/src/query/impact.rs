@@ -141,9 +141,7 @@ fn collect(terms: &[Term], all: bool, k: usize) -> ScoreCollector {
 }
 
 fn charge(left: &mut usize, blocks: usize) -> Result<()> {
-    *left = left
-        .checked_sub(blocks * BLOCK)
-        .ok_or_else(|| Error::Query("impact posting working set exceeds query budget".into()))?;
+    *left = left.checked_sub(blocks * BLOCK).ok_or_else(working_limit)?;
     Ok(())
 }
 
@@ -233,80 +231,122 @@ pub(crate) async fn rank(
         .await?;
         heap = collect(&terms, all, k);
     }
-    // A residual page can be omitted if its maximum cannot compete or
-    // an already complete required list has no candidate within its ID range.
-    let floor = heap.threshold();
+    // Resolve short lists first. A list whose prefix was pruned is already
+    // complete for every document that can still win.
+    let mut floor = heap.threshold();
     let mut order: Vec<_> = (0..terms.len()).collect();
     order.sort_by_key(|&i| terms[i].layout.pages.len());
+    let mut known = [false; MAX_TERMS];
     let mut lead: Option<usize> = None;
-    for i in order {
-        if terms.len() == 2
-            && let Some(l) = lead
-            && terms[i].next == terms[i].layout.ordered
-            && terms[i].next < terms[i].layout.pages.len()
-        {
-            let mut confirmed = collect(&terms, true, k);
-            let (a, b) = terms.split_at_mut(1);
-            let (target, source) = if l == 0 {
-                (&mut b[0], &a[0])
-            } else {
-                (&mut a[0], &b[0])
-            };
-            verify_residual(reader, target, source, floor, &mut confirmed, &mut left).await?;
-            continue;
-        }
+    let mut requests = 384;
+    for (step, i) in order.into_iter().enumerate() {
         let term = &terms[i];
-        let mut ranges: Vec<Range<usize>> = Vec::new();
-        if term.next == term.layout.ordered {
-            let mut lo = 0;
-            for (j, p) in term.layout.pages.iter().enumerate().skip(term.next) {
-                let hi = p.last;
-                let can_win = upper(&terms, i, term.weight.upper(p)) >= floor;
-                let candidate = lead.is_none_or(|l| {
-                    let rows = &terms[l].rows;
-                    let first = rows.partition_point(|r| r.0 < lo);
-                    rows[first..]
-                        .iter()
-                        .take_while(|r| r.0 <= hi)
-                        .any(|&(_, s)| {
-                            let bound = terms.iter().enumerate().fold(0., |sum, (j, t)| {
-                                sum + if j == l {
-                                    s
-                                } else if j == i {
-                                    term.weight.upper(p)
-                                } else {
-                                    t.max()
+        if term.next == term.layout.ordered && term.next < term.layout.pages.len() {
+            let join = Residual {
+                terms: &terms,
+                index: i,
+                known,
+                lead,
+                all,
+            };
+            let plan = join.plan(floor);
+            let mut added = Vec::new();
+            let mut confirmed = ScoreCollector::new(k);
+            let mut cursor = 0;
+            let pages = &term.layout.pages;
+            while cursor < plan.len() {
+                let cutoff = floor.max(confirmed.threshold());
+                let mut stop = cursor;
+                let mut selected = Vec::new();
+                // Probe the strongest intervals first. After two small waves
+                // use document order to combine neighboring reads.
+                let wave = if cursor < 32 && lead.is_some() {
+                    16
+                } else {
+                    plan.len()
+                };
+                while stop < plan.len() && stop - cursor < wave && plan[stop].1 >= cutoff {
+                    selected.push(plan[stop].0);
+                    stop += 1;
+                }
+                if selected.is_empty() {
+                    break;
+                }
+                cursor = stop;
+                selected.sort_unstable();
+                let ranges = coalesce(pages, &selected);
+                if ranges.len() > requests {
+                    return Err(Error::Query(
+                        "impact posting range count exceeds query budget".into(),
+                    ));
+                }
+                requests -= ranges.len();
+                for group in ranges.chunks(8) {
+                    let reads = futures::future::try_join_all(group.iter().map(|r| {
+                        let first = pages[r.start].start;
+                        let size = pages[r.end - 1].end - first;
+                        async move {
+                            let raw = reader
+                                .read_postings(
+                                    term.base.checked_add(first.into()).ok_or_else(invalid)?,
+                                    size.into(),
+                                )
+                                .await?;
+                            if raw.len() != size as usize {
+                                return Err(invalid());
+                            }
+                            Ok(raw)
+                        }
+                    }))
+                    .await?;
+                    let mut scratch = Vec::with_capacity(BLOCK);
+                    for (range, raw) in group.iter().zip(reads) {
+                        let start = pages[range.start].start;
+                        for index in range.clone() {
+                            // The gap may contain a page already probed in an earlier wave.
+                            if selected.binary_search(&index).is_err() {
+                                continue;
+                            }
+                            let page = &pages[index];
+                            scratch.clear();
+                            page.decode(
+                                &raw[(page.start - start) as usize..(page.end - start) as usize],
+                                reader.num_docs(),
+                                &mut scratch,
+                            )?;
+                            let max = term.weight.upper(page);
+                            for row in &scratch {
+                                let score = term.weight.score(row.tf, row.len);
+                                if !score.is_finite() || score > max {
+                                    return Err(invalid());
                                 }
-                            });
-                            bound >= floor
-                        })
-                });
-                if can_win && candidate {
-                    if let Some(r) = ranges.last_mut()
-                        && r.end == j
-                    {
-                        r.end += 1;
-                    } else {
-                        ranges.push(j..j + 1);
+                                if upper(&terms, i, score) < cutoff {
+                                    continue;
+                                }
+                                if let Some(bound) = join.bound(row.doc, score)
+                                    && bound >= cutoff
+                                {
+                                    if step + 1 == terms.len() {
+                                        confirmed.insert(row.doc, bound);
+                                    }
+                                    if added.len() >= left {
+                                        return Err(working_limit());
+                                    }
+                                    added.push((row.doc, score));
+                                }
+                            }
+                        }
                     }
                 }
-                lo = hi + 1;
+            }
+            if !added.is_empty() {
+                left -= added.len();
+                terms[i].rows.extend(added);
+                terms[i].sort()?;
+                floor = collect(&terms, all, k).threshold();
             }
         }
-        let blocks = ranges.iter().map(Range::len).sum();
-        charge(&mut left, blocks)?;
-        if ranges.len() > 256 {
-            return Err(Error::Query(
-                "impact posting range count exceeds query budget".into(),
-            ));
-        }
-        if blocks > 0 {
-            terms[i].rows.reserve_exact(blocks * BLOCK);
-            for r in ranges {
-                terms[i].extend(reader, r).await?;
-            }
-            terms[i].sort()?;
-        }
+        known[i] = true;
         if (all || upper(&terms, i, 0.) < floor)
             && lead.is_none_or(|l| terms[l].rows.len() > terms[i].rows.len())
         {
@@ -316,95 +356,85 @@ pub(crate) async fn rank(
     Ok(Some(collect(&terms, all, k).into_scored_docs()))
 }
 
-/// Only one term remains unresolved. Rank its disjoint pages by the
-/// strongest possible join, then tighten the floor using confirmed pairs.
-/// A partial OR row must never occupy two places in the threshold heap.
-async fn verify_residual(
-    reader: &SegmentReader,
-    target: &mut Term,
-    source: &Term,
-    floor: f32,
-    confirmed: &mut ScoreCollector,
-    left: &mut usize,
-) -> Result<()> {
-    let mut plan = Vec::new();
-    let mut lo = 0;
-    let mut seen = 0;
-    for (i, page) in target.layout.pages.iter().enumerate().skip(target.next) {
-        let hi = source.rows.partition_point(|r| r.0 <= page.last);
-        let best = target.weight.upper(page);
-        for &(doc, s) in &source.rows[lo..hi] {
-            if s + best < floor {
-                continue;
-            }
-            while seen < target.rows.len() && target.rows[seen].0 < doc {
-                seen += 1;
-            }
-            if seen < target.rows.len() && target.rows[seen].0 == doc {
-                continue;
-            }
-            if let Some((prev, bound)) = plan.last_mut()
-                && *prev == i
-            {
-                *bound = f32::max(*bound, s + best);
+fn working_limit() -> Error {
+    Error::Query("impact posting working set exceeds query budget".into())
+}
+
+struct Residual<'a> {
+    terms: &'a [Term],
+    index: usize,
+    known: [bool; MAX_TERMS],
+    lead: Option<usize>,
+    all: bool,
+}
+impl Residual<'_> {
+    fn bound(&self, doc: u32, score: f32) -> Option<f32> {
+        let mut sum = 0.;
+        for (i, t) in self.terms.iter().enumerate() {
+            sum += if i == self.index {
+                score
+            } else if !self.known[i] {
+                t.max()
+            } else if let Ok(j) = t.rows.binary_search_by_key(&doc, |r| r.0) {
+                t.rows[j].1
+            } else if self.all || self.lead == Some(i) {
+                return None;
             } else {
-                plan.push((i, s + best));
-            }
+                0.
+            };
         }
-        lo = hi;
+        Some(sum)
     }
-    plan.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    let mut added = Vec::new();
-    let mut requests = 0;
-    for wave in plan.chunks(16) {
-        let cutoff = confirmed.threshold().max(floor);
-        let active = wave.partition_point(|p| p.1 >= cutoff);
-        if active == 0 {
-            break;
-        }
-        requests += active;
-        if requests > 256 {
-            return Err(Error::Query(
-                "impact posting range count exceeds query budget".into(),
-            ));
-        }
-        charge(left, active)?;
-        let matches = futures::future::try_join_all(wave[..active].iter().map(|&(i, _)| {
-            let page = &target.layout.pages[i];
-            let weight = target.weight;
-            let base = target.base;
-            async move {
-                let mut rows = Vec::new();
-                read_pages(reader, base, std::slice::from_ref(page), |_, batch| {
-                    for row in batch {
-                        let score = weight.score(row.tf, row.len);
-                        if !score.is_finite() || score > weight.upper(page) {
-                            return Err(invalid());
-                        }
-                        if let Ok(j) = source.rows.binary_search_by_key(&row.doc, |r| r.0) {
-                            let sum = source.rows[j].1 + score;
-                            if sum >= cutoff {
-                                rows.push((row.doc, score, sum));
-                            }
-                        }
+    fn plan(&self, floor: f32) -> Vec<(usize, f32)> {
+        let term = &self.terms[self.index];
+        let mut plan = Vec::new();
+        let mut lo = 0;
+        for (i, page) in term.layout.pages.iter().enumerate().skip(term.next) {
+            let best = term.weight.upper(page);
+            let bound = if let Some(l) = self.lead {
+                let source = &self.terms[l].rows;
+                let hi = source.partition_point(|r| r.0 <= page.last);
+                let mut maximum = f32::NEG_INFINITY;
+                for &(doc, s) in &source[lo..hi] {
+                    if self.terms.len() == 2 && s + best < floor {
+                        continue;
                     }
-                    Ok(())
-                })
-                .await?;
-                Ok::<_, Error>(rows)
+                    if let Some(sum) = self.bound(doc, best)
+                        && sum >= floor
+                        && sum > maximum
+                        && term.rows.binary_search_by_key(&doc, |r| r.0).is_err()
+                    {
+                        maximum = sum;
+                    }
+                }
+                lo = hi;
+                maximum
+            } else {
+                upper(self.terms, self.index, best)
+            };
+            if bound >= floor {
+                plan.push((i, bound));
             }
-        }))
-        .await?;
-        for (doc, score, sum) in matches.into_iter().flatten() {
-            confirmed.insert(doc, sum);
-            added.push((doc, score));
+        }
+        plan.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        plan
+    }
+}
+
+/// Cover short gaps to trade a bounded amount of overfetch for fewer round trips.
+fn coalesce(pages: &[Page], selected: &[usize]) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for &i in selected {
+        if let Some(r) = ranges.last_mut()
+            && pages[i].start - pages[r.end - 1].end <= 12 << 10
+            && pages[i].end - pages[r.start].start <= 512 << 10
+        {
+            r.end = i + 1;
+        } else {
+            ranges.push(i..i + 1);
         }
     }
-    if !added.is_empty() {
-        target.rows.extend(added);
-        target.sort()?;
-    }
-    Ok(())
+    ranges
 }
 
 async fn read_pages(
@@ -494,4 +524,70 @@ pub(crate) async fn probe(
         return Err(invalid());
     }
     Ok(found)
+}
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use super::*;
+    use crate::structures::{BlockPostingList, PostingList};
+
+    #[test]
+    fn coalesced_ranges_are_bounded_and_incomplete_joins_cannot_set_a_floor() -> Result<()> {
+        let mut list = PostingList::with_capacity(3 * BLOCK);
+        for doc in 0..(3 * BLOCK) as u32 {
+            list.push(doc, 1);
+        }
+        let docs = (3 * BLOCK) as u32;
+        let blocks = BlockPostingList::from_posting_list(&list)?;
+        let data = impact::encode(&blocks, docs, |_| 10, |_, _| 1.)?;
+        let layout = || {
+            Layout::open(
+                &data[..impact::directory_size(docs)?],
+                docs,
+                docs,
+                data.len() as u64,
+            )
+        };
+        let mut pages = layout()?.pages;
+        let ranges = coalesce(&pages, &[0, 2]);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0], 0..3);
+        pages[2].start += 13 << 10;
+        pages[2].end += 13 << 10;
+        assert_eq!(coalesce(&pages, &[0, 2]), [0..1, 2..3]);
+        let make = |rows| -> Result<Term> {
+            Ok(Term {
+                base: 0,
+                layout: layout()?,
+                weight: Weight {
+                    params: Bm25Params::default(),
+                    avg: 10.,
+                    idf: 1.,
+                },
+                next: 0,
+                rows,
+            })
+        };
+        let terms = [
+            make(vec![(1, 3.), (2, 2.)])?,
+            make(vec![(1, 2.)])?,
+            make(vec![])?,
+        ];
+        let mut known = [false; MAX_TERMS];
+        known[..2].fill(true);
+        let mut join = Residual {
+            terms: &terms,
+            index: 2,
+            known,
+            lead: Some(0),
+            all: true,
+        };
+        assert_eq!(join.bound(1, 1.), Some(6.));
+        assert_eq!(join.bound(2, 1.), None);
+        assert_eq!(join.plan(6.), [(0, 6.)]);
+        join.all = false;
+        assert_eq!(join.bound(2, 1.), Some(3.));
+        assert_eq!(join.bound(3, 1.), None);
+        Ok(())
+    }
 }
