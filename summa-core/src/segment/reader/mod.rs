@@ -2979,7 +2979,7 @@ impl SegmentReader {
         !self.store.data_slice().is_sync()
     }
 
-    pub(crate) fn plan_document_reads(
+    pub(crate) async fn plan_document_reads(
         &self,
         docs: &[DocId],
         remaining: &mut usize,
@@ -2989,7 +2989,7 @@ impl SegmentReader {
             .copied()
             .filter(|&doc| self.is_alive(doc))
             .collect();
-        Ok(self.store.plan_reads(&live, remaining)?)
+        Ok(self.store.plan_reads(&live, remaining).await?)
     }
 
     pub(crate) async fn doc_with_reads(
@@ -3091,7 +3091,7 @@ impl SegmentReader {
     }
 
     /// Get raw store blocks for optimized merging
-    pub fn store_raw_blocks(&self) -> Vec<RawStoreBlock> {
+    pub fn store_raw_blocks(&self) -> std::io::Result<Vec<RawStoreBlock>> {
         self.store.raw_blocks()
     }
 

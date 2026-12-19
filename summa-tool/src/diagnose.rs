@@ -502,7 +502,7 @@ async fn diagnose_segment(
     // Store shape from the block index alone (no decompression): bytes/doc is
     // the retrieval cost driver, block sizes show whether the configured block
     // budget is actually being filled.
-    let store_blocks = segment.store_raw_blocks();
+    let store_blocks = segment.store_raw_blocks()?;
     let store_docs: u64 = store_blocks
         .iter()
         .map(|block| u64::from(block.num_docs))

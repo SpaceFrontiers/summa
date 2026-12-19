@@ -57,7 +57,7 @@ impl SegmentMerger {
                 self.ensure_not_cancelled()?;
                 result.map_err(crate::Error::Io)?;
             } else {
-                let raw_blocks = segment.store_raw_blocks();
+                let raw_blocks = segment.store_raw_blocks()?;
                 let data_slice = segment.store_data_slice();
                 let result = store_merger
                     .append_store(data_slice, &raw_blocks, self.cancellation.as_deref())
