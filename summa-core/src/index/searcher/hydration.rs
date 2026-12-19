@@ -63,7 +63,9 @@ impl<D: Directory + 'static> Searcher<D> {
         for (segment, docs) in groups {
             plans.push((
                 segment,
-                self.segments[segment].plan_document_reads(&docs, &mut remaining)?,
+                self.segments[segment]
+                    .plan_document_reads(&docs, &mut remaining)
+                    .await?,
             ));
         }
         let requests: Vec<_> = plans.iter().flat_map(|(_, plan)| plan.requests()).collect();
