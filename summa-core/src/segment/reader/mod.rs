@@ -2844,16 +2844,30 @@ impl SegmentReader {
         term: &[u8],
     ) -> Result<Option<BlockPostingList>> {
         match self.text_term_info(field, term).await? {
-            Some(info) => self.read_text_postings(&info).await.map(Some),
+            Some(info) => self.read_text_postings(field, &info).await.map(Some),
             None => Ok(None),
         }
     }
 
-    pub(crate) async fn read_text_postings(&self, info: &TermInfo) -> Result<BlockPostingList> {
+    pub(crate) async fn read_text_postings(
+        &self,
+        _field: Field,
+        info: &TermInfo,
+    ) -> Result<BlockPostingList> {
         if let Some(list) = Self::decode_inline_postings(info)? {
             return Ok(list);
         }
-        Ok(self.postings.read(self.text_posting_extent(info)?).await?)
+        let range = self.text_posting_extent(info)?;
+        #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
+        if let Some(tail) = self.norm_tail(_field, info)? {
+            let (list, bytes) = futures::try_join!(
+                self.postings.read(range),
+                self.postings.file().read_bytes_range(tail.clone())
+            )?;
+            self.bind_norms(_field, info, tail.start, &list, &bytes)?;
+            return Ok(list);
+        }
+        Ok(self.postings.read(range).await?)
     }
 
     pub(crate) async fn probe_text_blocks(
@@ -4106,10 +4120,14 @@ impl SegmentReader {
             None => return Ok(None),
         };
 
-        self.read_text_postings_sync(&term_info).map(Some)
+        self.read_text_postings_sync(field, &term_info).map(Some)
     }
 
-    pub(crate) fn read_text_postings_sync(&self, info: &TermInfo) -> Result<BlockPostingList> {
+    pub(crate) fn read_text_postings_sync(
+        &self,
+        _field: Field,
+        info: &TermInfo,
+    ) -> Result<BlockPostingList> {
         if let Some(list) = Self::decode_inline_postings(info)? {
             return Ok(list);
         }

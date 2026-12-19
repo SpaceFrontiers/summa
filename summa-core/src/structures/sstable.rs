@@ -576,6 +576,8 @@ pub enum TermInfo {
     External {
         posting_offset: u64,
         posting_len: u64,
+        /// Optional scoring bytes immediately following the ordinary block list.
+        scoring_len: u32,
         doc_freq: u32,
         /// Position data offset (0 if no positions)
         position_offset: u64,
@@ -588,6 +590,7 @@ impl TermInfo {
     /// Create an external reference
     pub fn external(posting_offset: u64, posting_len: u64, doc_freq: u32) -> Self {
         TermInfo::External {
+            scoring_len: 0,
             posting_offset,
             posting_len,
             doc_freq,
@@ -605,6 +608,7 @@ impl TermInfo {
         position_len: u64,
     ) -> Self {
         TermInfo::External {
+            scoring_len: 0,
             posting_offset,
             posting_len,
             doc_freq,
@@ -801,21 +805,19 @@ impl SSTableValue for TermInfo {
                 doc_freq,
                 position_offset,
                 position_len,
+                scoring_len,
             } => {
-                // Tag byte 0x00 = external marker (no positions)
-                // Tag byte 0x01 = external with positions
+                let tag = u8::from(*position_len > 0) | (u8::from(*scoring_len > 0) << 1);
+                writer.write_u8(tag)?;
+                write_vint(writer, *doc_freq as u64)?;
+                write_vint(writer, *posting_offset)?;
+                write_vint(writer, *posting_len)?;
                 if *position_len > 0 {
-                    writer.write_u8(0x01)?;
-                    write_vint(writer, *doc_freq as u64)?;
-                    write_vint(writer, *posting_offset)?;
-                    write_vint(writer, *posting_len)?;
                     write_vint(writer, *position_offset)?;
                     write_vint(writer, *position_len)?;
-                } else {
-                    writer.write_u8(0x00)?;
-                    write_vint(writer, *doc_freq as u64)?;
-                    write_vint(writer, *posting_offset)?;
-                    write_vint(writer, *posting_len)?;
+                }
+                if *scoring_len > 0 {
+                    write_vint(writer, u64::from(*scoring_len))?;
                 }
             }
         }
@@ -844,6 +846,8 @@ impl SSTableValue for TermInfo {
             }
             Some(0x00) => 3,
             Some(0x01) => 5,
+            Some(0x02) => 4,
+            Some(0x03) => 6,
             Some(0xFF) | None => {
                 *reader = &[];
                 return Err(truncated_term_info());
@@ -877,28 +881,32 @@ impl SSTableValue for TermInfo {
                 data,
                 data_len,
             })
-        } else if tag == 0x00 {
-            // External (no positions)
-            let doc_freq = read_vint(reader)? as u32;
+        } else if tag <= 3 {
+            let doc_freq =
+                u32::try_from(read_vint(reader)?).map_err(|_| invalid_term_info_tag(tag))?;
             let posting_offset = read_vint(reader)?;
             let posting_len = read_vint(reader)?;
+            let (position_offset, position_len) = if tag & 1 != 0 {
+                (read_vint(reader)?, read_vint(reader)?)
+            } else {
+                (0, 0)
+            };
+            let scoring_len = if tag & 2 != 0 {
+                let n = read_vint(reader)?;
+                if n == 0 || n > u32::MAX as u64 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid scoring length",
+                    ));
+                }
+                n as u32
+            } else {
+                0
+            };
             Ok(TermInfo::External {
                 posting_offset,
                 posting_len,
-                doc_freq,
-                position_offset: 0,
-                position_len: 0,
-            })
-        } else if tag == 0x01 {
-            // External with positions
-            let doc_freq = read_vint(reader)? as u32;
-            let posting_offset = read_vint(reader)?;
-            let posting_len = read_vint(reader)?;
-            let position_offset = read_vint(reader)?;
-            let position_len = read_vint(reader)?;
-            Ok(TermInfo::External {
-                posting_offset,
-                posting_len,
+                scoring_len,
                 doc_freq,
                 position_offset,
                 position_len,
@@ -3503,6 +3511,22 @@ mod tests {
 
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(error.to_string(), "SSTable block suffix truncated");
+    }
+
+    #[test]
+    fn scoring_tail_is_part_of_the_external_dictionary_entry() {
+        for pos in [0, 99] {
+            let mut info = TermInfo::external_with_positions(345, 67, 200, 0, pos);
+            if let TermInfo::External { scoring_len, .. } = &mut info {
+                *scoring_len = 202;
+            }
+            let mut bytes = Vec::new();
+            info.serialize(&mut bytes).unwrap();
+            assert_eq!(TermInfo::deserialize(&mut bytes.as_slice()).unwrap(), info);
+            let mut input = bytes.as_slice();
+            TermInfo::skip(&mut input).unwrap();
+            assert!(input.is_empty());
+        }
     }
 
     #[test]

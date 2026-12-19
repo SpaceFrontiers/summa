@@ -32,7 +32,7 @@ pub(super) async fn execute(
         return Ok(Some(Vec::new()));
     }
 
-    let rare_postings = reader.read_text_postings(&metadata[lead]).await?;
+    let rare_postings = reader.read_text_postings(field, &metadata[lead]).await?;
     let mut rare = rare_postings.iterator();
     let mut docs = Vec::with_capacity(lead_df as usize);
     let mut columns = vec![Vec::new(); terms.len()];
@@ -85,7 +85,7 @@ pub(super) async fn execute(
                 .collect::<Vec<_>>(),
             None => {
                 log::debug!("Selective AND: reading full posting extent for required term");
-                let list = reader.read_text_postings(&metadata[index]).await?;
+                let list = reader.read_text_postings(field, &metadata[index]).await?;
                 let mut cursor = list.iterator();
                 let found = docs
                     .iter()

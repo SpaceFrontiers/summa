@@ -5,6 +5,7 @@
 
 mod first_pages;
 mod hydration;
+mod paged_postings;
 mod posting_lengths;
 pub use hydration::{DOCUMENT_READ_BATCH_SIZE, DocumentReadBatch};
 
@@ -1989,6 +1990,9 @@ impl<D: Directory + 'static> Searcher<D> {
         limit: usize,
         offset: usize,
     ) -> Result<crate::query::SearchResponse> {
+        if let Some(response) = self.ranked_prefix(query_str, limit, offset).await? {
+            return Ok(response);
+        }
         let parser = self.query_parser();
         let query = parser
             .parse(query_str)
