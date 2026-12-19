@@ -2823,6 +2823,10 @@ impl SegmentReader {
         !self.postings.file().is_sync()
     }
 
+    pub(crate) fn has_paged_terms(&self) -> bool {
+        self.term_dict.has_paged_routing()
+    }
+
     pub(crate) async fn text_term_info(
         &self,
         field: Field,

@@ -2194,6 +2194,10 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
         self.cache.cached_bytes()
     }
 
+    pub(crate) fn has_paged_routing(&self) -> bool {
+        matches!(self.block_index, Routing::Paged(_))
+    }
+
     /// Look up a key (async - may need to load block)
     ///
     /// Uses bloom filter for fast negative lookups, then memory-efficient
@@ -2238,7 +2242,7 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
     async fn batch_blocks(&self, keys: &[&[u8]]) -> io::Result<Vec<(BlockAddr, usize)>> {
         let mut positions = Vec::new();
         // Process a directory page once even if inputs alternate between pages.
-        if matches!(self.block_index, Routing::Paged(_)) {
+        if self.has_paged_routing() {
             positions.extend(0..keys.len());
             positions.sort_unstable_by_key(|&i| keys[i]);
         }
@@ -2257,7 +2261,7 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
                 requests.push((addr, position));
             }
         }
-        if matches!(self.block_index, Routing::Flat(_)) {
+        if !self.has_paged_routing() {
             requests.sort_unstable_by_key(|(addr, _)| addr.offset);
         }
         Ok(requests)

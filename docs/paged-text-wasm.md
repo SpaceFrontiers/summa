@@ -205,3 +205,11 @@ The root ends at the dictionary or the footer. No Bloom filter is stored.
   order keys by page and restore input order. Whole-table leading
   prefetch skips STB6. Iteration and bounded prefix scans use demand reads.
   Synchronous queries require an inline file handle.
+
+On STB6, the impact scorer polls dictionary lookups concurrently for
+eligible Boolean top-k queries (up to eight terms) and exact two-term
+phrases. This lets a range transport combine same-file requests for
+independent terms. Results are consumed in query order. The transport
+controls deduplication and batching. Cached or out-of-phase reads can
+change the number of requests. Flat tables retain sequential eligibility
+checks. The posting, position and scoring budgets are unchanged.
