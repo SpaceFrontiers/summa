@@ -576,7 +576,9 @@ pub enum TermInfo {
     External {
         posting_offset: u64,
         posting_len: u64,
-        /// Optional scoring bytes immediately following the ordinary block list.
+        /// Score-ordered pages instead of the ordinary document-ordered block list.
+        impact: bool,
+        /// Optional scoring bytes immediately following the posting extent.
         scoring_len: u32,
         doc_freq: u32,
         /// Position data offset (0 if no positions)
@@ -590,6 +592,7 @@ impl TermInfo {
     /// Create an external reference
     pub fn external(posting_offset: u64, posting_len: u64, doc_freq: u32) -> Self {
         TermInfo::External {
+            impact: false,
             scoring_len: 0,
             posting_offset,
             posting_len,
@@ -608,6 +611,7 @@ impl TermInfo {
         position_len: u64,
     ) -> Self {
         TermInfo::External {
+            impact: false,
             scoring_len: 0,
             posting_offset,
             posting_len,
@@ -693,6 +697,10 @@ impl TermInfo {
             data,
             data_len,
         })
+    }
+
+    pub(crate) fn is_impact(&self) -> bool {
+        matches!(self, Self::External { impact: true, .. })
     }
 
     /// Get document frequency
@@ -806,8 +814,11 @@ impl SSTableValue for TermInfo {
                 position_offset,
                 position_len,
                 scoring_len,
+                impact,
             } => {
-                let tag = u8::from(*position_len > 0) | (u8::from(*scoring_len > 0) << 1);
+                let tag = u8::from(*position_len > 0)
+                    | (u8::from(*scoring_len > 0) << 1)
+                    | (u8::from(*impact) << 2);
                 writer.write_u8(tag)?;
                 write_vint(writer, *doc_freq as u64)?;
                 write_vint(writer, *posting_offset)?;
@@ -846,8 +857,8 @@ impl SSTableValue for TermInfo {
             }
             Some(0x00) => 3,
             Some(0x01) => 5,
-            Some(0x02) => 4,
-            Some(0x03) => 6,
+            Some(0x02 | 0x06) => 4,
+            Some(0x03 | 0x07) => 6,
             Some(0xFF) | None => {
                 *reader = &[];
                 return Err(truncated_term_info());
@@ -881,7 +892,7 @@ impl SSTableValue for TermInfo {
                 data,
                 data_len,
             })
-        } else if tag <= 3 {
+        } else if tag <= 3 || matches!(tag, 6 | 7) {
             let doc_freq =
                 u32::try_from(read_vint(reader)?).map_err(|_| invalid_term_info_tag(tag))?;
             let posting_offset = read_vint(reader)?;
@@ -907,6 +918,7 @@ impl SSTableValue for TermInfo {
                 posting_offset,
                 posting_len,
                 scoring_len,
+                impact: tag & 4 != 0,
                 doc_freq,
                 position_offset,
                 position_len,

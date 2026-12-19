@@ -251,7 +251,7 @@ impl SegmentMerger {
                 let seg = &segments[*seg_idx];
                 async move {
                     Ok::<_, crate::Error>(match external {
-                        Some((off, len)) => Some(seg.read_postings(off, len).await?),
+                        Some((off, len)) => Some(seg.standard_postings(ti, off, len).await?),
                         None => None,
                     })
                 }

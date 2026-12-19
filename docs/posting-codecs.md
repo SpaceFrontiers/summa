@@ -427,3 +427,35 @@ In order, the tail contains the following sections determined by DF.
 
 Serve all files from the same authenticated immutable generation.
 See [the remote reader guide](paged-text-wasm.md#sealed-posting-lists).
+
+### Opt-in impact postings (IMP1)
+
+External tags 6 and 7 use the same dictionary fields as tags 2 and 3.
+For 32,768 through 134,217,728 postings, the posting extent contains one
+copy of each match. Its only scoring tail is the 176-byte rank section.
+Exact lengths live in the pages. The position file retains document order.
+
+All fixed-width integers are little-endian. The 24-byte header contains
+`IMP1`, u32 DF, u32 document count, u32 prefix capacity (2²¹) and the
+first eight bytes of SHA-256 of the directory. Each 24-byte directory
+entry covers 4,096 rows except the last, which may be short. It gives
+four u32 values (exclusive end relative to the extent, largest document
+ID, first TF and first length), then eight bytes of SHA-256 of the
+encoded page. A length must fit a u16. The directory immediately follows
+the header. The first page starts after the last directory entry.
+
+The first 512 pages, or the whole list if shorter, are ordered by descending
+unit-IDF BM25 with ties broken by ascending TF, length and document ID.
+Remaining pages each cover a disjoint interval of the remaining IDs, in
+ascending interval order. Within each page the same score ordering applies.
+Each payload starts with 0 for raw or 1 for Zstandard and expands to at
+most 64 KiB. Runs use unsigned varints for TF, length, count and increasing
+document ID gaps, resetting the previous ID to zero at each run.
+
+Read from an authenticated immutable snapshot. Checksums detect accidental
+damage to fetched bytes. They cannot establish the correctness of bounds
+in untrusted publisher output. Sealing is an explicit native operation.
+During scans and merges the decoder sorts the prefix by document ID and
+merges it with one restored residual page at a time. Original position
+cursors follow from cumulative TF. Ordinary source blocks still use their
+existing copy path.

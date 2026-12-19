@@ -1391,6 +1391,17 @@ impl Query for BooleanQuery {
         !self.must.is_empty() || !self.must_not.is_empty()
     }
 
+    fn required_children(&self) -> Option<&[Arc<dyn Query>]> {
+        (self.should.is_empty()
+            && self.must_not.is_empty()
+            && !self.must.is_empty()
+            && self.proximity.is_none()
+            && self.global_stats.is_none()
+            && self.text_heap_factor == 1.
+            && self.max_terms == 0)
+            .then_some(&self.must)
+    }
+
     fn should_children(&self) -> Option<&[Arc<dyn Query>]> {
         if self.must.is_empty()
             && self.must_not.is_empty()

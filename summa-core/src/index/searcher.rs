@@ -1998,6 +1998,28 @@ impl<D: Directory + 'static> Searcher<D> {
             .parse(query_str)
             .map_err(crate::error::Error::Query)?;
 
+        if let [reader] = self.segment_readers()
+            && reader.has_lazy_postings()
+            && reader.num_live_docs() == reader.num_docs()
+            && limit > 0
+            && offset.saturating_add(limit) <= 20
+            && let Some(hits) =
+                crate::query::impact::rank(reader, query.as_ref(), limit + offset).await?
+        {
+            let hits: Vec<_> = hits
+                .into_iter()
+                .skip(offset)
+                .map(|hit| crate::query::SearchHit {
+                    address: crate::query::DocAddress::new(reader.meta().id, hit.doc_id),
+                    score: hit.score,
+                    matched_fields: Vec::new(),
+                })
+                .collect();
+            return Ok(crate::query::SearchResponse {
+                total_hits: hits.len() as u32,
+                hits,
+            });
+        }
         let (results, _total_seen) = self
             .search_internal(query.as_ref(), limit, offset, false)
             .await?;

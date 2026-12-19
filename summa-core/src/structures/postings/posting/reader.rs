@@ -45,15 +45,19 @@ impl DeferredPosting {
 
     #[cfg(test)]
     pub(crate) fn from_list(list: &BlockPostingList) -> Self {
+        Self::from_restored(list).unwrap()
+    }
+
+    pub(crate) fn from_restored(list: &BlockPostingList) -> io::Result<Self> {
         let mut bytes = Vec::new();
-        list.serialize(&mut bytes).unwrap();
+        list.serialize(&mut bytes)?;
         let bytes = OwnedBytes::new(bytes);
-        let footer = Footer::parse(&bytes).unwrap();
-        Self {
+        let footer = Footer::parse(&bytes)?;
+        Ok(Self {
             bytes,
             footer,
             content_error: Default::default(),
-        }
+        })
     }
 }
 

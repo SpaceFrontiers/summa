@@ -945,6 +945,9 @@ impl TermPositionCursor {
 }
 
 impl TermPositions {
+    pub(crate) fn is_selected(&self) -> bool {
+        self.0.selected.is_some()
+    }
     pub(crate) fn has_unique_positions(&self) -> bool {
         has_unique_positions(&self.0.bytes)
     }

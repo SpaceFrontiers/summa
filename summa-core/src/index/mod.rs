@@ -886,6 +886,9 @@ pub(crate) async fn segments_missing_posting_bounds<D: crate::directories::Direc
         for _ in 0..POSTING_BOUNDS_PROBE_TERMS {
             match terms.next().await? {
                 Some((_, info)) => {
+                    if info.is_impact() {
+                        continue;
+                    }
                     if let Some(range) = info.external_info() {
                         external = Some(range);
                         break;

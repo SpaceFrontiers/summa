@@ -2858,6 +2858,26 @@ impl SegmentReader {
             return Ok(list);
         }
         let range = self.text_posting_extent(info)?;
+        if info.is_impact() {
+            if info.doc_freq() > self.num_docs() {
+                return Err(crate::structures::postings::impact::invalid());
+            }
+            let data = self.postings.file().read_bytes_range(range.clone()).await?;
+            #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
+            if let Some(norms) = self.doc_lengths(_field)
+                && norms.reserve_tail(range.start, info.doc_freq() as usize)
+            {
+                let mut ids = Vec::with_capacity(info.doc_freq() as usize);
+                let mut lengths = Vec::with_capacity(ids.capacity());
+                let list = self.restore_impact(info, &data, |id, len| {
+                    ids.push(id);
+                    lengths.push(len);
+                })?;
+                norms.install_tail(range.start, ids, lengths);
+                return Ok(list);
+            }
+            return self.restore_impact(info, &data, |_, _| {});
+        }
         #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
         if let Some(tail) = self.norm_tail(_field, info)? {
             let (list, bytes) = futures::try_join!(
@@ -2876,6 +2896,15 @@ impl SegmentReader {
         candidates: &[DocId],
         competitive: Option<&(dyn Fn(u32, u32) -> bool + Sync)>,
     ) -> Result<Option<Vec<(DocId, u32)>>> {
+        if info.is_impact() {
+            // The OR planner can require winners outside the candidate set.
+            if competitive.is_some() {
+                return Ok(None);
+            }
+            return crate::query::impact::probe(self, info, candidates)
+                .await
+                .map(Some);
+        }
         if info.external_info().is_none() {
             return Ok(None);
         }
@@ -2895,6 +2924,21 @@ impl SegmentReader {
             list.push(doc, tf);
         }
         Ok(Some(BlockPostingList::from_posting_list(&list)?))
+    }
+
+    fn restore_impact(
+        &self,
+        info: &TermInfo,
+        raw: &[u8],
+        norm: impl FnMut(u32, u16),
+    ) -> Result<BlockPostingList> {
+        crate::structures::postings::impact::restore(
+            raw,
+            info.doc_freq(),
+            self.num_docs(),
+            info.position_info().is_some(),
+            norm,
+        )
     }
 
     fn text_posting_extent(&self, info: &TermInfo) -> Result<std::ops::Range<u64>> {
@@ -3098,7 +3142,34 @@ impl SegmentReader {
     }
 
     #[cfg(feature = "native")]
-    pub(crate) fn posting_file_range(&self, offset: u64, len: u64) -> Result<FileHandle> {
+    pub(crate) async fn standard_postings(
+        &self,
+        info: &TermInfo,
+        offset: u64,
+        len: u64,
+    ) -> Result<OwnedBytes> {
+        let raw = self.read_postings(offset, len).await?;
+        if !info.is_impact() {
+            return Ok(raw);
+        }
+        let list = self.restore_impact(info, &raw, |_, _| {})?;
+        let mut out = Vec::new();
+        list.serialize(&mut out)?;
+        Ok(OwnedBytes::new(out))
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) async fn posting_file_range(
+        &self,
+        info: &TermInfo,
+        offset: u64,
+        len: u64,
+    ) -> Result<FileHandle> {
+        if info.is_impact() {
+            return Ok(FileHandle::from_bytes(
+                self.standard_postings(info, offset, len).await?,
+            ));
+        }
         let range = checked_file_range(offset, len, self.postings.file().len(), "posting")?;
         Ok(self.postings.file().slice(range))
     }
@@ -4131,7 +4202,12 @@ impl SegmentReader {
         if let Some(list) = Self::decode_inline_postings(info)? {
             return Ok(list);
         }
-        Ok(self.postings.read_sync(self.text_posting_extent(info)?)?)
+        let range = self.text_posting_extent(info)?;
+        if info.is_impact() {
+            let data = self.postings.file().read_bytes_range_sync(range)?;
+            return self.restore_impact(info, &data, |_, _| {});
+        }
+        Ok(self.postings.read_sync(range)?)
     }
 
     /// Synchronous position list lookup — requires Inline (mmap/RAM) file handles.
