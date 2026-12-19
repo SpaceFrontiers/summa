@@ -199,3 +199,20 @@ async function search(query, limit, offset) {
 
 A mismatched term, generation, segment map or damaged row throws. The
 [format contract](../docs/posting-codecs.md) describes limits and fallback.
+
+For plain terms whose scattered matches would read many pages, a publisher
+can generate [exact posting lengths](../docs/paged-text-wasm.md#opt-in-exact-lengths-in-posting-order).
+Use local files for generation because this needs all matching document
+lengths. The consumer uses the usual scorer with the supplied lengths.
+Serialize calls on this index while the exclusive search is running.
+
+```js
+const row = await publisher.precompute_posting_lengths("biology");
+// Publish under publisher.first_page_term("biology") for this snapshot.
+const hits = await index.search_with_posting_lengths("biology", 20, 40, row);
+```
+
+For cold opens, export the slices immediately after loading the immutable
+snapshot with `index.export_cache()`. Publish them as `index.slicecache`.
+Both workers and windows use the current global fetch function. Size the
+cache with `RemoteIndex.with_cache_size(url, bytes)` before calling load.

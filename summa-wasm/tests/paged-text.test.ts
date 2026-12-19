@@ -248,3 +248,49 @@ test("RemoteIndex warms startup slices without a Window", async () => {
 	expect(reads).toEqual([["index.slicecache", slices.byteLength]]);
 	expect(await warm.search("startup", 10)).toEqual(await cold.search("startup", 10));
 });
+
+test("exact posting lengths skip scattered page reads only for the requested query", async () => {
+	await init();
+	const storage = new InMemoryFS();
+	const local = await LocalIndex.withStorage(
+		storage,
+		"index docs { field body: text<simple> [indexed<positions>, stored] }",
+	);
+	for (let segment = 0; segment < 2; segment++) {
+		await local.addDocuments(Array.from({ length: 1000 }, (_, j) => ({
+			body: "shared other" + " word".repeat(j % 31 === 0 ? 300 : j % 8),
+		})));
+		await local.commit();
+	}
+	const { reads } = serve(storage);
+	const index = new RemoteIndex(url);
+	await index.load();
+	index.set_norm_retention(0);
+	const row = await index.precompute_posting_lengths("shared");
+	expect(row.length).toBeLessThan(1000);
+	const small = await index.precompute_posting_lengths("word");
+	await expect(index.precompute_posting_lengths("shared OR word")).rejects.toBeDefined();
+	await expect(index.search_with_posting_lengths("other", 20, 0, row)).rejects.toBeDefined();
+	await expect(index.search_with_posting_lengths("shared", 20, 0, row.slice(1))).rejects.toBeDefined();
+	const corrupt = row.slice();
+	corrupt[corrupt.length - 1] ^= 1;
+	await expect(index.search_with_posting_lengths("shared", 20, 0, corrupt)).rejects.toBeDefined();
+	const cold = new RemoteIndex(url);
+	await cold.load();
+	reads.length = 0;
+	for (const [q, data] of [["Shared", row], ["word", small]] as const) {
+		for (const skip of [0, 7]) {
+			expect(await cold.search_with_posting_lengths(q, 20, skip, data))
+				.toEqual(await local.searchOffset(q, 20, skip));
+		}
+	}
+	expect(reads.filter(([path]) => path.endsWith(".chunks"))).toEqual([]);
+	expect(cold.cache_stats().norm_bytes).toBe(0);
+	await cold.search("shared", 20);
+	expect(reads.some(([path]) => path.endsWith(".chunks"))).toBe(true);
+	await local.addDocument({ body: "shared" });
+	await local.commit();
+	const updated = new RemoteIndex(url);
+	await updated.load();
+	await expect(updated.search_with_posting_lengths("shared", 20, 0, row)).rejects.toBeDefined();
+});

@@ -205,6 +205,36 @@ impl RemoteIndex {
         self.searcher.as_ref()?.first_page_term(query)
     }
 
+    /// Build a compact, exact length row offline for one plain text term.
+    pub async fn precompute_posting_lengths(&self, query: &str) -> Result<Vec<u8>, JsValue> {
+        self.searcher
+            .as_ref()
+            .ok_or("Index not loaded")?
+            .precompute_posting_lengths(query)
+            .await
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Score one term with its authenticated length row. Requires exclusive use.
+    pub async fn search_with_posting_lengths(
+        &mut self,
+        query: &str,
+        limit: usize,
+        offset: usize,
+        row: &[u8],
+    ) -> Result<JsValue, JsValue> {
+        let response = self
+            .searcher
+            .as_mut()
+            .ok_or("Index not loaded")?
+            .query_with_posting_lengths(query, limit, offset, row)
+            .await
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        response
+            .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
     /// Run the standard scorer once and return a portable 233-byte top-20 row.
     pub async fn precompute_first_page(
         &self,
