@@ -97,6 +97,7 @@ impl<D: Directory + 'static> Searcher<D> {
             terms,
             SSTableWriterConfig {
                 bloom_sizing: BloomSizing::PowerOfTwo { bound: Some(count) },
+                use_bloom_filter: !ranked,
                 compression_level: CompressionLevel::FAST,
                 ..Default::default()
             },
@@ -212,7 +213,12 @@ impl<D: Directory + 'static> Searcher<D> {
         }
         reader.check_posting_integrity()?;
         post.flush()?;
-        Ok((dict.finish()?, post))
+        let terms = if ranked {
+            dict.finish_paged()?
+        } else {
+            dict.finish()?
+        };
+        Ok((terms, post))
     }
 }
 

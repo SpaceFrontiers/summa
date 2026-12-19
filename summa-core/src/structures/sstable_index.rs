@@ -385,6 +385,12 @@ pub struct MmapBlockIndex {
 /// Restart interval: store full (uncompressed) key every R entries
 const RESTART_INTERVAL: usize = 16;
 
+pub(super) struct PageBounds<'a> {
+    pub first: &'a [u8],
+    pub upper: Option<&'a [u8]>,
+    pub max_key_bytes: usize,
+}
+
 impl MmapBlockIndex {
     /// Build mmap-friendly index from entries.
     ///
@@ -453,6 +459,13 @@ impl MmapBlockIndex {
 
     /// Load from raw bytes
     pub fn load(data: OwnedBytes) -> io::Result<Self> {
+        Self::load_bounded(data, None)
+    }
+
+    pub(super) fn load_bounded(
+        data: OwnedBytes,
+        fences: Option<PageBounds<'_>>,
+    ) -> io::Result<Self> {
         if data.len() < 16 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -585,6 +598,18 @@ impl MmapBlockIndex {
             current_key.extend_from_slice(&reader[..suffix_len]);
             reader = &reader[suffix_len..];
 
+            if let Some(bounds) = &fences
+                && (current_key.len() > bounds.max_key_bytes
+                    || (ordinal == 0 && current_key != bounds.first)
+                    || bounds
+                        .upper
+                        .is_some_and(|end| current_key.as_slice() >= end))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "block key outside its routing page",
+                ));
+            }
             if previous_key
                 .as_ref()
                 .is_some_and(|previous| previous.as_slice() >= current_key.as_slice())

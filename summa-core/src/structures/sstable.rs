@@ -19,6 +19,8 @@
 //! 5. **Bloom Filter**: Fast negative lookups to skip unnecessary I/O
 
 mod decoded_block;
+mod routing;
+use routing::Routing;
 #[cfg(test)]
 mod dictionary_config_tests;
 
@@ -1399,7 +1401,17 @@ impl<W: Write, V: SSTableValue> SSTableWriter<W, V> {
         Ok(())
     }
 
-    pub fn finish(mut self) -> io::Result<W> {
+    pub fn finish(self) -> io::Result<W> {
+        self.finish_with_routing(false)
+    }
+
+    /// Opt into a two-level directory for large range-served tables.
+    /// Small tables keep STB5. STB6 does not need a full-table Bloom filter.
+    pub fn finish_paged(self) -> io::Result<W> {
+        self.finish_with_routing(true)
+    }
+
+    fn finish_with_routing(mut self, paged: bool) -> io::Result<W> {
         if self.failed {
             return Err(io::Error::other("cannot finish a failed SSTable writer"));
         }
@@ -1407,7 +1419,7 @@ impl<W: Write, V: SSTableValue> SSTableWriter<W, V> {
         self.flush_block()?;
 
         let bloom = std::mem::replace(&mut self.bloom, BloomBuild::Disabled);
-        let bloom_filter = bloom.finish(self.num_entries, &self.config);
+        let paged = paged && self.index.len() > routing::WIDTH;
 
         let data_end_offset = self.current_offset;
 
@@ -1415,10 +1427,10 @@ impl<W: Write, V: SSTableValue> SSTableWriter<W, V> {
         // Convert to (key, BlockAddr) pairs for the new index format
         let entries: Vec<(Vec<u8>, BlockAddr)> = self
             .index
-            .iter()
+            .into_iter()
             .map(|e| {
                 (
-                    e.first_key.clone(),
+                    e.first_key,
                     BlockAddr {
                         offset: e.offset,
                         length: e.length,
@@ -1427,26 +1439,35 @@ impl<W: Write, V: SSTableValue> SSTableWriter<W, V> {
             })
             .collect();
 
-        // Build FST-based index if native feature is enabled, otherwise use mmap index
-        #[cfg(feature = "native")]
-        let index_bytes = FstBlockIndex::build(&entries)?;
-        #[cfg(not(feature = "native"))]
-        let index_bytes = MmapBlockIndex::build(&entries)?;
-
-        // Write index bytes with length prefix
-        self.writer
-            .write_u32::<LittleEndian>(index_bytes.len() as u32)?;
-        self.writer.write_all(&index_bytes)?;
-        self.current_offset += 4 + index_bytes.len() as u64;
-
-        // Write bloom filter if present
-        let bloom_offset = if let Some(ref bloom) = bloom_filter {
-            let offset = self.current_offset;
-            bloom.write_to(&mut self.writer)?;
-            self.current_offset += bloom.serialized_len() as u64;
-            offset
+        let (directory_offset, magic) = if paged {
+            let (root, end) = routing::write(&mut self.writer, &entries, data_end_offset)?;
+            self.current_offset = end;
+            (root, routing::MAGIC)
         } else {
-            0
+            let bloom_filter = bloom.finish(self.num_entries, &self.config);
+            // Build FST-based index if native feature is enabled, otherwise use mmap index
+            #[cfg(feature = "native")]
+            let index_bytes = FstBlockIndex::build(&entries)?;
+            #[cfg(not(feature = "native"))]
+            let index_bytes = MmapBlockIndex::build(&entries)?;
+
+            // Write index bytes with length prefix
+            self.writer
+                .write_u32::<LittleEndian>(index_bytes.len() as u32)?;
+            self.writer.write_all(&index_bytes)?;
+            self.current_offset += 4 + index_bytes.len() as u64;
+
+            // Write bloom filter if present
+            let bloom_offset = if let Some(ref bloom) = bloom_filter {
+                let offset = self.current_offset;
+                bloom.write_to(&mut self.writer)?;
+                self.current_offset += bloom.serialized_len() as u64;
+                offset
+            } else {
+                0
+            };
+
+            (bloom_offset, SSTABLE_MAGIC)
         };
 
         // Write dictionary if present
@@ -1465,11 +1486,11 @@ impl<W: Write, V: SSTableValue> SSTableWriter<W, V> {
         // Write extended footer
         self.writer.write_u64::<LittleEndian>(data_end_offset)?;
         self.writer.write_u64::<LittleEndian>(self.num_entries)?;
-        self.writer.write_u64::<LittleEndian>(bloom_offset)?; // 0 if no bloom
+        self.writer.write_u64::<LittleEndian>(directory_offset)?; // STB5 Bloom start or STB6 root
         self.writer.write_u64::<LittleEndian>(dict_offset)?; // 0 if no dict
         self.writer
             .write_u8(self.config.compression_level.0 as u8)?;
-        self.writer.write_u32::<LittleEndian>(SSTABLE_MAGIC)?;
+        self.writer.write_u32::<LittleEndian>(magic)?;
 
         Ok(self.writer)
     }
@@ -1492,8 +1513,8 @@ struct BlockIndexEntry {
 pub struct AsyncSSTableReader<V: SSTableValue> {
     /// FileHandle for the data portion (blocks only) - fetches ranges on demand
     data_slice: FileHandle,
-    /// Memory-efficient block index (FST or mmap)
-    block_index: BlockIndex,
+    /// Ordinary block index or a paged directory for range reads.
+    block_index: Routing,
     num_entries: u64,
     /// Retained decompressed blocks: private, or the process-wide cache.
     cache: ReaderBlockCache,
@@ -1894,7 +1915,7 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
         }
 
         // Read footer (37 bytes)
-        // Format: data_end(8) + num_entries(8) + bloom_offset(8) + dict_offset(8) + compression_level(1) + magic(4)
+        // Format: data_end(8) + num_entries(8) + bloom_or_root_offset(8) + dict_offset(8) + compression_level(1) + magic(4)
         let footer_bytes = file_handle
             .read_bytes_range(file_len - 37..file_len)
             .await?;
@@ -1902,18 +1923,18 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
         let mut reader = footer_bytes.as_slice();
         let data_end_offset = reader.read_u64::<LittleEndian>()?;
         let num_entries = reader.read_u64::<LittleEndian>()?;
-        let bloom_offset = reader.read_u64::<LittleEndian>()?;
+        let routing_offset = reader.read_u64::<LittleEndian>()?;
         let dict_offset = reader.read_u64::<LittleEndian>()?;
         // The footer records the writer's compression level; readers only
         // need to skip the byte, zstd frames carry their own parameters.
         let _compression_level = reader.read_u8()?;
         let magic = reader.read_u32::<LittleEndian>()?;
 
-        if magic != SSTABLE_MAGIC {
+        if magic != SSTABLE_MAGIC && magic != routing::MAGIC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "Invalid SSTable magic: 0x{magic:08X} (required STB5); the term dictionary \
+                    "Invalid SSTable magic: 0x{magic:08X} (required STB5 or STB6); the term dictionary \
                      was written by an incompatible Summa"
                 ),
             ));
@@ -1926,16 +1947,18 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
                 "SSTable data section extends past its footer",
             ));
         }
-        if bloom_offset != 0 && (bloom_offset < data_end_offset || bloom_offset >= footer_start) {
+        if routing_offset != 0
+            && (routing_offset < data_end_offset || routing_offset >= footer_start)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "SSTable bloom filter offset is out of bounds",
+                "SSTable routing offset is out of bounds",
             ));
         }
         if dict_offset != 0
             && (dict_offset < data_end_offset
                 || dict_offset >= footer_start
-                || (bloom_offset != 0 && dict_offset <= bloom_offset))
+                || (routing_offset != 0 && dict_offset <= routing_offset))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1943,24 +1966,104 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
             ));
         }
 
+        let end = if dict_offset != 0 {
+            dict_offset
+        } else {
+            footer_start
+        };
+        let (block_index, bloom_filter) = if magic == routing::MAGIC {
+            (
+                Routing::open(
+                    &file_handle,
+                    data_end_offset,
+                    routing_offset,
+                    end,
+                    num_entries,
+                )
+                .await?,
+                None,
+            )
+        } else {
+            Self::open_flat(&file_handle, data_end_offset, routing_offset, end, compact).await?
+        };
+
+        // Load dictionary if present
+        let dictionary = if dict_offset > 0 {
+            let dict_start = dict_offset;
+            // Read dictionary size first
+            let dict_header_end = dict_start.checked_add(4).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "dictionary range overflow")
+            })?;
+            if dict_header_end > footer_start {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "dictionary header is truncated",
+                ));
+            }
+            let dict_len_bytes = file_handle
+                .read_bytes_range(dict_start..dict_header_end)
+                .await?;
+            let dict_len = u32::from_le_bytes([
+                dict_len_bytes[0],
+                dict_len_bytes[1],
+                dict_len_bytes[2],
+                dict_len_bytes[3],
+            ]) as u64;
+            if dict_len > MAX_SSTABLE_DICTIONARY_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SSTable dictionary exceeds safety limit",
+                ));
+            }
+            let dict_end = dict_header_end.checked_add(dict_len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "dictionary range overflow")
+            })?;
+            if dict_end != footer_start {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SSTable dictionary length is inconsistent",
+                ));
+            }
+            let dict_data = file_handle
+                .read_bytes_range(dict_header_end..dict_end)
+                .await?;
+            Some(CompressionDict::from_owned_bytes(dict_data))
+        } else {
+            None
+        };
+
+        // Create a lazy slice for just the data portion
+        let data_slice = file_handle.slice(0..data_end_offset);
+
+        Ok(Self {
+            data_slice,
+            block_index,
+            num_entries,
+            cache,
+            bloom_filter,
+            dictionary,
+            _phantom: std::marker::PhantomData,
+        })
+    }
+
+    async fn open_flat(
+        file_handle: &FileHandle,
+        data_end_offset: u64,
+        bloom_offset: u64,
+        bloom_end: u64,
+        compact: bool,
+    ) -> io::Result<(Routing, Option<BloomFilter>)> {
         // Read index section
         let index_start = data_end_offset;
         let index_end = if bloom_offset != 0 {
             bloom_offset
-        } else if dict_offset != 0 {
-            dict_offset
         } else {
-            footer_start
+            bloom_end
         };
         // Fetch the adjacent filter header with the block directory. On a
         // remote browser handle a large optional negative-lookup accelerator
         // costs more than many exact block reads. Keep small filters inline.
         const INLINE_BLOOM: u64 = 16 * 1024;
-        let bloom_end = if dict_offset != 0 {
-            dict_offset
-        } else {
-            footer_start
-        };
         let bloom_len = bloom_end - index_end;
         let remote = compact && !file_handle.is_sync();
         let prefix = if bloom_offset == 0 {
@@ -2050,63 +2153,7 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
             }
         };
 
-        // Load dictionary if present
-        let dictionary = if dict_offset > 0 {
-            let dict_start = dict_offset;
-            // Read dictionary size first
-            let dict_header_end = dict_start.checked_add(4).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "dictionary range overflow")
-            })?;
-            if dict_header_end > footer_start {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "dictionary header is truncated",
-                ));
-            }
-            let dict_len_bytes = file_handle
-                .read_bytes_range(dict_start..dict_header_end)
-                .await?;
-            let dict_len = u32::from_le_bytes([
-                dict_len_bytes[0],
-                dict_len_bytes[1],
-                dict_len_bytes[2],
-                dict_len_bytes[3],
-            ]) as u64;
-            if dict_len > MAX_SSTABLE_DICTIONARY_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "SSTable dictionary exceeds safety limit",
-                ));
-            }
-            let dict_end = dict_header_end.checked_add(dict_len).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "dictionary range overflow")
-            })?;
-            if dict_end != footer_start {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "SSTable dictionary length is inconsistent",
-                ));
-            }
-            let dict_data = file_handle
-                .read_bytes_range(dict_header_end..dict_end)
-                .await?;
-            Some(CompressionDict::from_owned_bytes(dict_data))
-        } else {
-            None
-        };
-
-        // Create a lazy slice for just the data portion
-        let data_slice = file_handle.slice(0..data_end_offset);
-
-        Ok(Self {
-            data_slice,
-            block_index,
-            num_entries,
-            cache,
-            bloom_filter,
-            dictionary,
-            _phantom: std::marker::PhantomData,
-        })
+        Ok((Routing::Flat(block_index), bloom_filter))
     }
 
     /// Number of entries
@@ -2166,19 +2213,10 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
             return Ok(None);
         }
 
-        // Use block index to find the block that could contain the key
-        let block_idx = match self.block_index.locate(key) {
-            Some(idx) => idx,
-            None => {
-                log::debug!("SSTable::get key not found (before first block)");
-                return Ok(None);
-            }
+        let Some((_, addr)) = self.block_index.lookup(key).await? else {
+            return Ok(None);
         };
-
-        log::debug!("SSTable::get loading block_idx={}", block_idx);
-
-        // Now we know exactly which block to load - single I/O
-        let block_data = self.load_block(block_idx).await?;
+        let block_data = self.load_address(addr).await?;
         self.search_block(&block_data, key)
     }
 
@@ -2186,10 +2224,10 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
     /// cache retention. Results preserve input order and duplicate keys.
     /// Scratch is O(keys), plus one ordinary bounded decompressed block.
     pub async fn get_batch(&self, keys: &[&[u8]]) -> io::Result<Vec<Option<V>>> {
-        let requests = self.batch_blocks(keys);
+        let requests = self.batch_blocks(keys).await?;
         let mut results = vec![None; keys.len()];
         for group in requests.chunk_by(|a, b| a.0 == b.0) {
-            let block = self.load_block(group[0].0).await?;
+            let block = self.load_address(group[0].0).await?;
             for &(_, position) in group {
                 results[position] = self.search_block(&block, keys[position])?;
             }
@@ -2197,10 +2235,17 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
         Ok(results)
     }
 
-    /// Shared admission and block ordering for both execution modes.
-    fn batch_blocks(&self, keys: &[&[u8]]) -> Vec<(usize, usize)> {
+    async fn batch_blocks(&self, keys: &[&[u8]]) -> io::Result<Vec<(BlockAddr, usize)>> {
+        let mut positions = Vec::new();
+        // Process a directory page once even if inputs alternate between pages.
+        if matches!(self.block_index, Routing::Paged(_)) {
+            positions.extend(0..keys.len());
+            positions.sort_unstable_by_key(|&i| keys[i]);
+        }
         let mut requests = Vec::with_capacity(keys.len());
-        for (position, key) in keys.iter().enumerate() {
+        for i in 0..keys.len() {
+            let position = positions.get(i).copied().unwrap_or(i);
+            let key = keys[position];
             if self
                 .bloom_filter
                 .as_ref()
@@ -2208,21 +2253,38 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
             {
                 continue;
             }
-            if let Some(block) = self.block_index.locate(key) {
-                requests.push((block, position));
+            if let Some((_, addr)) = self.block_index.lookup(key).await? {
+                requests.push((addr, position));
             }
         }
-        requests.sort_unstable_by_key(|&(block, _)| block);
-        requests
+        if matches!(self.block_index, Routing::Flat(_)) {
+            requests.sort_unstable_by_key(|(addr, _)| addr.offset);
+        }
+        Ok(requests)
+    }
+
+    // Inline handles complete every routing read on the first poll. Never
+    // start a network operation or enter a runtime from a synchronous API.
+    #[cfg(feature = "sync")]
+    fn inline<T>(&self, read: impl std::future::Future<Output = io::Result<T>>) -> io::Result<T> {
+        use futures::FutureExt;
+        if !self.data_slice.is_sync() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "synchronous access requires an inline table",
+            ));
+        }
+        read.now_or_never()
+            .ok_or_else(|| io::Error::other("inline directory lookup suspended"))?
     }
 
     /// Synchronous batch lookup with the same per-block reuse as `get_batch`.
     #[cfg(feature = "sync")]
     pub fn get_batch_sync(&self, keys: &[&[u8]]) -> io::Result<Vec<Option<V>>> {
-        let requests = self.batch_blocks(keys);
+        let requests = self.inline(self.batch_blocks(keys))?;
         let mut results = vec![None; keys.len()];
         for group in requests.chunk_by(|a, b| a.0 == b.0) {
-            let block = self.load_block_sync(group[0].0)?;
+            let block = self.load_address_sync(group[0].0)?;
             for &(_, position) in group {
                 results[position] = self.search_block(&block, keys[position])?;
             }
@@ -2255,6 +2317,10 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
             log::debug!("SSTable bulk prefetch skipped: reader uses the shared cache");
             return Ok(());
         };
+        // A remote directory must not issue speculative metadata reads.
+        let Routing::Flat(index) = &self.block_index else {
+            return Ok(());
+        };
         let num_blocks = self.block_index.len();
         let max_blocks = {
             let cache = local.read();
@@ -2272,7 +2338,7 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
         let mut end = 0;
         let mut planned = 0;
         for i in 0..num_blocks.min(max_blocks) {
-            let addr = self.block_index.get_addr(i).ok_or_else(|| {
+            let addr = index.get_addr(i).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "SSTable prefetch block missing")
             })?;
             let block_end = addr
@@ -2301,7 +2367,7 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
         let all_data = self.data_slice.read_bytes_range(start..end).await?;
         let mut inserted = 0;
         for i in 0..planned {
-            let addr = self.block_index.get_addr(i).unwrap();
+            let addr = index.get_addr(i).unwrap();
             if local.read().blocks.contains_key(&addr.offset) {
                 continue;
             }
@@ -2337,7 +2403,11 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
     /// Load a block (checks cache first, then loads from FileSlice)
     /// Uses dictionary decompression if dictionary is present
     async fn load_block(&self, block_idx: usize) -> io::Result<Arc<DecodedBlock>> {
-        let addr = self.block_addr(block_idx)?;
+        let addr = self.block_index.addr(block_idx).await?;
+        self.load_address(addr).await
+    }
+
+    async fn load_address(&self, addr: BlockAddr) -> io::Result<Arc<DecodedBlock>> {
         if let Some(block) = self.cache.get(addr.offset) {
             return Ok(block);
         }
@@ -2347,19 +2417,12 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
 
     /// Synchronous block load — only works for Inline (mmap/RAM) file handles.
     #[cfg(feature = "sync")]
-    fn load_block_sync(&self, block_idx: usize) -> io::Result<Arc<DecodedBlock>> {
-        let addr = self.block_addr(block_idx)?;
+    fn load_address_sync(&self, addr: BlockAddr) -> io::Result<Arc<DecodedBlock>> {
         if let Some(block) = self.cache.get(addr.offset) {
             return Ok(block);
         }
         let compressed = self.data_slice.read_bytes_range_sync(addr.byte_range())?;
         self.decode_and_retain(addr, compressed.as_slice())
-    }
-
-    fn block_addr(&self, block_idx: usize) -> io::Result<BlockAddr> {
-        self.block_index
-            .get_addr(block_idx)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Block index out of range"))
     }
 
     fn decode_and_retain(
@@ -2393,15 +2456,10 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
             return Ok(None);
         }
 
-        // Use block index to find the block that could contain the key
-        let block_idx = match self.block_index.locate(key) {
-            Some(idx) => idx,
-            None => {
-                return Ok(None);
-            }
+        let Some((_, addr)) = self.inline(self.block_index.lookup(key))? else {
+            return Ok(None);
         };
-
-        let block_data = self.load_block_sync(block_idx)?;
+        let block_data = self.load_address_sync(addr)?;
         self.search_block(&block_data, key)
     }
 
@@ -2452,10 +2510,11 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
 
     /// Prefetch blocks for a key range
     pub async fn prefetch_range(&self, start_key: &[u8], end_key: &[u8]) -> io::Result<()> {
-        let start_block = self.block_index.locate(start_key).unwrap_or(0);
+        let start_block = self.block_index.locate(start_key).await?.unwrap_or(0);
         let end_block = self
             .block_index
             .locate(end_key)
+            .await?
             .unwrap_or(self.block_index.len().saturating_sub(1));
 
         for block_idx in start_block..=end_block.min(self.block_index.len().saturating_sub(1)) {
@@ -2568,15 +2627,15 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
     ) -> io::Result<(Vec<T>, bool)> {
         let ending = ending.filter(|_| self.cache.builds_suffix_filters());
         let mut scan = PrefixScan::new(prefix, end, ending, max_results, max_scanned);
-        for block_idx in scan.blocks(&self.block_index) {
-            let addr = self.block_addr(block_idx)?;
+        for block_idx in scan.blocks(&self.block_index).await? {
+            let addr = self.block_index.addr(block_idx).await?;
             let hit = self.cache.get(addr.offset);
             let record = hit
                 .as_deref()
                 .is_some_and(|hit| self.cache.indexes_scan_of(hit));
             let block = match hit {
                 Some(block) => block,
-                None => self.load_block(block_idx).await?,
+                None => self.load_address(addr).await?,
             };
             if scan.skips(&block, block_idx)? {
                 continue;
@@ -2664,15 +2723,15 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
     ) -> io::Result<(Vec<T>, bool)> {
         let ending = ending.filter(|_| self.cache.builds_suffix_filters());
         let mut scan = PrefixScan::new(prefix, end, ending, max_results, max_scanned);
-        for block_idx in scan.blocks(&self.block_index) {
-            let addr = self.block_addr(block_idx)?;
+        for block_idx in self.inline(scan.blocks(&self.block_index))? {
+            let addr = self.inline(self.block_index.addr(block_idx))?;
             let hit = self.cache.get(addr.offset);
             let record = hit
                 .as_deref()
                 .is_some_and(|hit| self.cache.indexes_scan_of(hit));
             let block = match hit {
                 Some(block) => block,
-                None => self.load_block_sync(block_idx)?,
+                None => self.load_address_sync(addr)?,
             };
             if scan.skips(&block, block_idx)? {
                 continue;
@@ -2737,22 +2796,20 @@ impl<'p, T> PrefixScan<'p, T> {
         }
     }
 
-    fn blocks(&mut self, index: &BlockIndex) -> std::ops::Range<usize> {
-        if index.is_empty() || self.prefix.is_empty() {
-            return 0..0;
+    async fn blocks(&mut self, index: &Routing) -> io::Result<std::ops::Range<usize>> {
+        if index.len() == 0 || self.prefix.is_empty() {
+            return Ok(0..0);
         }
-        // `locate` returns `None` when `prefix` sorts before the first key of
-        // block 0. That is a miss for a point lookup, but a prefix of the
-        // smallest key still matches entries in block 0, so scans start there.
-        self.first_block = index.locate(self.prefix).unwrap_or(0);
-        // No key under `prefix` lies past the block that holds its successor.
-        self.last_block = prefix_successor(self.prefix)
-            .map_or(index.len() - 1, |end| index.locate(&end).unwrap_or(0));
-        if let Some(end) = self.end {
-            self.last_block = self.last_block.min(index.locate(end).unwrap_or(0));
+        // A prefix before the first key can still match block zero.
+        self.first_block = index.locate(self.prefix).await?.unwrap_or(0);
+        let successor = prefix_successor(self.prefix);
+        let upper = successor.as_deref().into_iter().chain(self.end).min();
+        self.last_block = match upper {
+            Some(key) => index.locate(key).await?.unwrap_or(0),
+            None => index.len() - 1,
         }
-        self.last_block = self.last_block.max(self.first_block);
-        self.first_block..self.last_block + 1
+        .max(self.first_block);
+        Ok(self.first_block..self.last_block + 1)
     }
 
     /// Skip an interior block whose suffix filter excludes `ending`. Every key
@@ -2920,7 +2977,7 @@ impl<'a, V: SSTableValue> AsyncSSTableIterator<'a, V> {
             block_offset: 0,
             block_entries_end: 0,
             current_key: Vec::new(),
-            finished: reader.block_index.is_empty(),
+            finished: reader.block_index.len() == 0,
         }
     }
 
@@ -2973,6 +3030,71 @@ impl<'a, V: SSTableValue> AsyncSSTableIterator<'a, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn paged_terms_route_only_needed_blocks_and_reject_damaged_pages() {
+        let mut writer = SSTableWriter::<_, u64>::new(Vec::new());
+        for i in 0..300_u64 {
+            writer.insert(&i.to_be_bytes(), &i).unwrap();
+            writer.flush_block().unwrap();
+        }
+        let data = writer.finish_paged().unwrap();
+        let ranges = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let open = |data: Vec<u8>| {
+            let ranges = ranges.clone();
+            let data = OwnedBytes::new(data);
+            AsyncSSTableReader::<u64>::open(
+                FileHandle::lazy(
+                    data.len() as u64,
+                    Arc::new(move |range| {
+                        ranges.lock().push(range.clone());
+                        let data = data.slice(range.start as usize..range.end as usize);
+                        Box::pin(async move { Ok(data) })
+                    }),
+                ),
+                0,
+            )
+        };
+        let reader = open(data.clone()).await.unwrap();
+        let footer = &data[data.len() - 37..];
+        let leaves = u64::from_le_bytes(footer[0..8].try_into().unwrap());
+        let root = u64::from_le_bytes(footer[16..24].try_into().unwrap());
+        assert_eq!(reader.stats().num_blocks, 300);
+        assert_eq!(ranges.lock().len(), 2);
+        assert!(ranges.lock().iter().all(|r| r.start >= root));
+        ranges.lock().clear();
+        let keys = [299u64, 128, 0, 127, 128, 300].map(u64::to_be_bytes);
+        let keys = keys.each_ref().map(|k| k.as_slice());
+        let expected = [Some(299), Some(128), Some(0), Some(127), Some(128), None];
+        assert_eq!(reader.get_batch(&keys).await.unwrap(), expected);
+        assert_eq!(
+            ranges.lock().iter().filter(|r| r.start >= leaves).count(),
+            3
+        );
+        assert_eq!(reader.get(&[]).await.unwrap(), None);
+        assert_eq!(reader.prefix_scan(&[0; 7]).await.unwrap().len(), 256);
+        assert_eq!(reader.all_entries().await.unwrap().len(), 300);
+        let local = AsyncSSTableReader::<u64>::open(
+            FileHandle::from_bytes(OwnedBytes::new(data.clone())),
+            1,
+        )
+        .await
+        .unwrap();
+        local.prefetch_leading_blocks().await.unwrap();
+        assert_eq!(local.get(keys[0]).await.unwrap(), Some(299));
+        #[cfg(feature = "sync")]
+        {
+            assert_eq!(local.get_batch_sync(&keys).unwrap(), expected);
+            assert_eq!(local.prefix_scan_sync(&[0; 7]).unwrap().len(), 256);
+        }
+        let mut damaged = data.clone();
+        damaged[leaves as usize] ^= 1;
+        let damaged = open(damaged).await.unwrap();
+        assert_eq!(damaged.get(keys[0]).await.unwrap(), Some(299));
+        assert!(damaged.get(keys[2]).await.is_err());
+        let mut damaged = data;
+        damaged[root as usize] ^= 1;
+        assert!(open(damaged).await.is_err());
+    }
 
     #[tokio::test]
     async fn value_projection_preserves_filtered_scan_budgets_order_and_errors() {
@@ -3194,10 +3316,10 @@ mod tests {
                 .flat_map(|key| [key.as_slice(), key.as_slice()])
                 .chain([b"".as_slice(), b"missing"])
                 .collect();
-            let mut blocks: Vec<_> = batch
-                .iter()
-                .filter_map(|key| reader.block_index.locate(key))
-                .collect();
+            let mut blocks = Vec::new();
+            for key in &batch {
+                blocks.extend(reader.block_index.locate(key).await.unwrap());
+            }
             blocks.sort_unstable();
             blocks.dedup();
             assert!(blocks.len() > 3);
@@ -3336,7 +3458,7 @@ mod tests {
     async fn unknown_sstable_magic_is_refused() {
         let (mut bytes, _) = keyed_table(100);
         let n = bytes.len();
-        bytes[n - 4..].copy_from_slice(&0x5354_4236u32.to_le_bytes()); // "STB6"
+        bytes[n - 4..].copy_from_slice(&0x5354_4237u32.to_le_bytes()); // "STB7"
         let handle = FileHandle::from_bytes(OwnedBytes::new(bytes));
         let err = match AsyncSSTableReader::<u64>::open(handle, 8).await {
             Ok(_) => panic!("unknown magic must be refused"),
@@ -3643,12 +3765,13 @@ mod tests {
         assert_eq!(decoded, expected.len());
         // Rejected in-range keys plus the start block's keys before `k02`;
         // the out-of-range key that ends the scan is not skipped.
-        let start_block = reader.block_index.locate(b"k02").unwrap();
-        let before = keys
-            .iter()
-            .filter(|key| key.as_str() < "k02")
-            .filter(|key| reader.block_index.locate(key.as_bytes()) == Some(start_block))
-            .count();
+        let start_block = reader.block_index.locate(b"k02").await.unwrap().unwrap();
+        let mut before = 0;
+        for key in keys.iter().filter(|key| key.as_str() < "k02") {
+            if reader.block_index.locate(key.as_bytes()).await.unwrap() == Some(start_block) {
+                before += 1;
+            }
+        }
         assert_eq!(skipped, 900 + before);
     }
 
@@ -3900,7 +4023,7 @@ mod tests {
         // Indexed blocks are charged exactly, and their offsets locate every entry.
         let (mut charged, mut indexed) = (0, 0);
         for block_idx in 0..shared.block_index.len() {
-            let offset = shared.block_addr(block_idx).unwrap().offset;
+            let offset = shared.block_index.addr(block_idx).await.unwrap().offset;
             let Some(block) = shared.cache.get(offset) else {
                 continue;
             };
