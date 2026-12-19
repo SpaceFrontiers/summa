@@ -17,6 +17,7 @@
 mod bitpacking4x;
 mod elias_fano;
 mod horizontal_bp128;
+pub(crate) mod impact;
 mod opt_p4d;
 mod partitioned_ef;
 mod positions;

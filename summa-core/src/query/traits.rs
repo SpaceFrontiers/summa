@@ -611,6 +611,12 @@ macro_rules! define_query_traits {
             fn should_children(&self) -> Option<&[std::sync::Arc<dyn Query>]> {
                 None
             }
+
+            /// Unmodified conjunction for exact remote ranking.
+            fn required_children(&self) -> Option<&[std::sync::Arc<dyn Query>]> {None}
+
+            /// Unmodified exact phrase for candidate-addressed verification.
+            fn exact_phrase(&self) -> Option<&super::PhraseQuery> {None}
         }
 
         /// Scored document stream: a DocSet that also provides scores.
@@ -841,6 +847,13 @@ impl Query for Box<dyn Query> {
 
     fn as_doc_bitset(&self, reader: &SegmentReader) -> Option<DocBitset> {
         (**self).as_doc_bitset(reader)
+    }
+
+    fn required_children(&self) -> Option<&[std::sync::Arc<dyn Query>]> {
+        (**self).required_children()
+    }
+    fn exact_phrase(&self) -> Option<&super::PhraseQuery> {
+        (**self).exact_phrase()
     }
 
     fn should_children(&self) -> Option<&[std::sync::Arc<dyn Query>]> {

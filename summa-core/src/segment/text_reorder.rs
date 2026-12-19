@@ -299,7 +299,7 @@ async fn plan_field(
                 let (offset, len) = info
                     .external_info()
                     .ok_or_else(|| crate::Error::Corruption("missing text postings".into()))?;
-                let bytes = reader.read_postings(offset, len).await?;
+                let bytes = reader.standard_postings(info, offset, len).await?;
                 let list = BlockPostingList::deserialize_zero_copy(bytes)?;
                 let mut postings = list.iterator();
                 while postings.doc() != TERMINATED {
@@ -722,7 +722,7 @@ pub(crate) async fn reorder_term(
                 .external_info()
                 .ok_or_else(|| crate::Error::Corruption("missing text postings".into()))?;
             let input = PostingBlockSource::open(
-                reader.posting_file_range(offset, len)?,
+                reader.posting_file_range(info, offset, len).await?,
                 directory_budget,
                 cancellation,
             )

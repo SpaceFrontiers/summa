@@ -200,6 +200,11 @@ impl SegmentReader {
                     .decode_inline_fixed()
                     .ok_or_else(|| Error::Corruption("invalid expanded inline postings".into()))?;
                 results.push(ExpandedPosting::Inline(inline));
+            } else if term_info.is_impact() {
+                let list = self.read_text_postings(field, &term_info).await?;
+                results.push(ExpandedPosting::External(
+                    crate::structures::postings::DeferredPosting::from_restored(&list)?,
+                ));
             } else if let Some((posting_offset, posting_len)) = term_info.external_info() {
                 let range = checked_file_range(
                     posting_offset,
@@ -309,6 +314,11 @@ impl SegmentReader {
                     .decode_inline_fixed()
                     .ok_or_else(|| Error::Corruption("invalid expanded inline postings".into()))?;
                 results.push(ExpandedPosting::Inline(inline));
+            } else if term_info.is_impact() {
+                let list = self.read_text_postings_sync(field, &term_info)?;
+                results.push(ExpandedPosting::External(
+                    crate::structures::postings::DeferredPosting::from_restored(&list)?,
+                ));
             } else if let Some((posting_offset, posting_len)) = term_info.external_info() {
                 let range = checked_file_range(
                     posting_offset,

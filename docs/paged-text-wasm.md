@@ -81,3 +81,42 @@ paged column. This optimizes normalization for compounds and phrases,
 without changing how they match or score. It does not bound the cost of
 the actual posting lists, positions or document hydration. Apply request
 and byte limits at the transport boundary.
+
+### Progressive remote top-k
+
+For large immutable plain-text indexes, `Searcher::write_impact_postings`
+opts into [impact pages](posting-codecs.md#opt-in-impact-postings-imp1)
+instead of the standard encoding for frequent terms. Follow the same
+private build and atomic publication steps above. Seal the ordinary
+source once. Upgrade all readers before switching generations. The
+physical order and rank tail depend on the exact scoring parameters.
+
+A lazy reader of one deletion-free segment uses these pages for windows
+ending at hit 20 or earlier. For two to eight plain terms in a single
+AND or OR, it reads high-scoring pages first. Only complete AND matches
+set the threshold. Partial OR scores give lower bounds. A page can be
+skipped when its maximum plus the other terms' maxima is strictly below
+that threshold. Equality remains eligible so ties are deterministic.
+Once one term supplies all possible winners, document intervals narrow
+the remaining reads. Verification probes the most promising
+intervals first and uses confirmed matches to tighten the threshold.
+Subsequent reads combine nearby pages in document order, bridging at
+most 12 KiB per gap. Only selected pages contribute scores.
+
+For eligible exact two-token phrases, the reader intersects document
+IDs, recovers logical position cursors and checks positions in batches
+ordered by an upper bound on phrase frequency. That bound uses the first
+term's frequency because repeated starts can share the same second
+position. Unselective verification may need the full position stream.
+Word-pair rewrites, slop, other query shapes and ordinary postings retain
+their existing scorer.
+
+The progressive Boolean reader budgets 12 × 2²⁰ decoded rows and limits
+contiguous reads to 4 MiB. A selective residual join can request up to
+384 ranges, each up to 512 KiB, in batches of at most eight.
+Phrase selection requires the shorter list to have at
+most 2²¹ rows and the other at most 10 × 2²⁰. Portable ordinary restoration
+limits an individual impact list to 2²³ rows. Exceeding a working budget
+returns a query error. These limits do not replace the transport's byte
+and request limits. A caller that needs deeper pages or complete counts
+should budget for a conventional scan.

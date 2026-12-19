@@ -2,6 +2,7 @@
 
 mod competitive;
 mod remote;
+pub(super) use remote::rank_impact;
 mod seed;
 use competitive::CompetitiveLengths;
 
@@ -504,6 +505,9 @@ macro_rules! phrase_early_returns {
 }
 
 impl Query for PhraseQuery {
+    fn exact_phrase(&self) -> Option<&PhraseQuery> {
+        (self.slop == 0 && self.global_stats.is_none()).then_some(self)
+    }
     fn word_pair_term(&self, reader: &SegmentReader) -> Option<super::TermQueryInfo> {
         Some(super::TermQueryInfo {
             field: self.field,

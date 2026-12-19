@@ -71,6 +71,7 @@ mod filtered;
 mod fusion;
 pub use filtered::FilteredQuery;
 mod global_stats;
+pub(crate) mod impact;
 mod phrase;
 mod planner;
 mod prefix;

@@ -402,7 +402,7 @@ impl SegmentMerger {
                 };
                 let cancellation = self.cancellation.as_deref();
                 let input = PostingBlockSource::open(
-                    source.posting_file_range(offset, len)?,
+                    source.posting_file_range(&info, offset, len).await?,
                     budget / 4,
                     cancellation,
                 )
