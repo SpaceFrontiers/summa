@@ -16,15 +16,15 @@ const MAX_PAGES: usize = (512 << 20) / PAGE;
 // Segment-level synchronous traversal has no replay boundary. Never hand
 // out a provisional length there, even while a search is awaiting I/O.
 thread_local! {
-    static REPLAYABLE: Cell<bool> = const { Cell::new(false) };
+    static REMAINING: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-async fn scoring_pass<T>(future: impl Future<Output = T>) -> T {
+async fn scoring_pass<T>(remaining: &mut usize, future: impl Future<Output = T>) -> T {
     let mut future = std::pin::pin!(future);
     std::future::poll_fn(|cx| {
-        let previous = REPLAYABLE.replace(true);
+        let previous = REMAINING.replace(Some(*remaining));
         let poll = future.as_mut().poll(cx);
-        REPLAYABLE.set(previous);
+        *remaining = REMAINING.replace(previous).unwrap();
         poll
     })
     .await
@@ -49,6 +49,7 @@ pub(super) struct Pages {
 struct PageSet {
     pages: Vec<Page>,
     posting: Option<PostingLengths>,
+    tails: Vec<(u64, PostingLengths)>,
 }
 
 #[derive(Debug)]
@@ -62,7 +63,16 @@ impl PostingLengths {
     fn get(&mut self, id: u32) -> Option<u32> {
         // Scorers normally walk the list in order. Seek only after a skip.
         if self.ids.get(self.next) != Some(&id) {
-            self.next = self.ids.binary_search(&id).ok()?;
+            if self.next > 0
+                && self.ids[self.next - 1] < id
+                && self.ids.get(self.next).is_none_or(|&n| n > id)
+            {
+                return None;
+            }
+            self.next = self.ids.partition_point(|&n| n < id);
+            if self.ids.get(self.next) != Some(&id) {
+                return None;
+            }
         }
         let value = self.lengths[self.next];
         self.next += 1;
@@ -79,6 +89,41 @@ impl Drop for PostingGuard {
 }
 
 impl DocLengths {
+    /// Charge the decoded (u32, u16) pairs across all columns and segments
+    /// before issuing any extra reads. Duplicate terms share a single tail.
+    pub(crate) fn reserve_tail(&self, offset: u64, count: usize) -> bool {
+        let Some(remote) = &self.remote else {
+            return false;
+        };
+        let Some(remaining) = REMAINING.get() else {
+            return false;
+        };
+        let state = remote.pages.lock();
+        if count > remaining
+            || state.posting.is_some()
+            || state.tails.len() >= 64
+            || state.tails.iter().any(|(start, _)| *start == offset)
+        {
+            return false;
+        }
+        REMAINING.set(Some(remaining - count));
+        true
+    }
+
+    pub(crate) fn install_tail(&self, offset: u64, ids: Vec<u32>, lengths: Vec<u16>) {
+        let mut pages = self.remote.as_ref().unwrap().pages.lock();
+        if pages.tails.len() < 64 && !pages.tails.iter().any(|(start, _)| *start == offset) {
+            pages.tails.push((
+                offset,
+                PostingLengths {
+                    ids,
+                    lengths,
+                    next: 0,
+                },
+            ));
+        }
+    }
+
     pub(crate) fn install_posting_lengths(
         &self,
         ids: Vec<u32>,
@@ -124,13 +169,21 @@ impl Pages {
         if let Some(length) = state.posting.as_mut().and_then(|posting| posting.get(doc)) {
             return length;
         }
+        for (_, posting) in &mut state.tails {
+            if let Some(length) = posting.get(doc) {
+                return length;
+            }
+        }
         let offset = doc as usize * 2;
         let page = &mut state.pages[offset / PAGE];
         if let Some(bytes) = &page.data {
             let i = offset % PAGE;
             u16::from_le_bytes([bytes[i], bytes[i + 1]]) as u32
         } else {
-            assert!(REPLAYABLE.get(), "HTTP lengths require a Searcher query");
+            assert!(
+                REMAINING.get().is_some(),
+                "HTTP lengths require a Searcher query"
+            );
             // This pass is discarded. No scores from it may escape.
             self.faulted.store(true, Relaxed);
             page.missing = true;
@@ -212,6 +265,7 @@ impl RemoteColumns<'_> {
                 pages: parking_lot::Mutex::new(PageSet {
                     pages: (0..count).map(|_| Page::default()).collect(),
                     posting: None,
+                    tails: Vec::new(),
                 }),
             })),
         })
@@ -261,8 +315,9 @@ impl NormCache {
         let _guard = self.scoring.lock().await;
         // Drop before unlocking, even on error or cancellation.
         let _cleanup = Cleanup(self);
+        let mut remaining = 8 << 20;
         for attempt in 0..8 {
-            let result = scoring_pass(run()).await?;
+            let result = scoring_pass(&mut remaining, run()).await?;
             if !fill(&self.columns, attempt).await? {
                 return Ok(result);
             }
@@ -276,6 +331,9 @@ impl NormCache {
 struct Cleanup<'a>(&'a NormCache);
 impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
+        for column in &self.0.columns {
+            column.pages.lock().tails.clear();
+        }
         trim(&self.0.columns, self.0.keep);
     }
 }

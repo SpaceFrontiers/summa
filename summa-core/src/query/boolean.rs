@@ -392,7 +392,7 @@ macro_rules! boolean_plan {
             let mut cursors = Vec::with_capacity(required_count + optional.len());
             for (index, info) in required.into_iter().chain(optional).enumerate() {
                 let postings = match required_metadata.next() {
-                    Some(term) => Some(reader.$read_postings_fn(&term) $(. $aw)* ?),
+                    Some(term) => Some(reader.$read_postings_fn(field, &term) $(. $aw)* ?),
                     None => reader.$get_postings_fn(field, &info.term) $(. $aw)* ?,
                 };
                 let Some(postings) = postings else {

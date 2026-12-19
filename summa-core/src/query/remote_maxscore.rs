@@ -72,7 +72,7 @@ pub(super) async fn plan(
     let mut lists = Vec::with_capacity(terms.len() + 1);
     let mut docs = Vec::with_capacity(count as usize);
     for (info, weight) in terms {
-        let list = reader.read_text_postings(&info).await?;
+        let list = reader.read_text_postings(field, &info).await?;
         let mut cursor = list.iterator();
         let before = docs.len();
         while cursor.doc() != TERMINATED && docs.len() <= count as usize {
@@ -130,6 +130,6 @@ pub(super) async fn plan(
         }
     }
     // Reuse the short lists even when no safe floor or cheap range plan exists.
-    lists.insert(dense, (reader.read_text_postings(&long).await?, idf));
+    lists.insert(dense, (reader.read_text_postings(field, &long).await?, idf));
     Ok(Some(lists))
 }

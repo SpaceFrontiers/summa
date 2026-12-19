@@ -12,7 +12,7 @@ fn invalid() -> Error {
     Error::Query("invalid posting lengths".into())
 }
 
-fn push_length(dst: &mut Vec<u8>, length: u16) {
+pub(super) fn push_length(dst: &mut Vec<u8>, length: u16) {
     if length < 255 {
         dst.push(length as u8);
     } else {
@@ -22,7 +22,7 @@ fn push_length(dst: &mut Vec<u8>, length: u16) {
 }
 
 #[cfg(any(target_arch = "wasm32", feature = "native-remote", test))]
-fn take_length(src: &mut &[u8]) -> Result<u16> {
+pub(super) fn take_length(src: &mut &[u8]) -> Result<u16> {
     let (&code, rest) = src.split_first().ok_or_else(invalid)?;
     *src = rest;
     if code != 255 {
@@ -68,7 +68,7 @@ impl<D: Directory> Searcher<D> {
                 {
                     return Err(invalid());
                 }
-                let list = reader.read_text_postings(&info).await?;
+                let list = reader.read_text_postings(field, &info).await?;
                 if list.doc_count() as usize != count {
                     return Err(invalid());
                 }

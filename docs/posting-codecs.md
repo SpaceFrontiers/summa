@@ -406,3 +406,24 @@ including appends and scorer changes. Use the ordinary search path when
 there is no row, the query is compound or structured, the offset is
 nonzero, or the requested limit exceeds 20. Never substitute an empty
 result for a failed range read or invalid row.
+
+### Optional sealed scoring tail
+
+External TermInfo tags 2 and 3 carry the same fields as tags 0 and 1
+plus a nonzero unsigned varint scoring length. This many bytes follow
+the ordinary posting extent in the same file, outside the block footer.
+Older readers reject the new tags. Inline entries are unchanged.
+
+In order, the tail contains the following sections determined by DF.
+
+- DF ≥ 512. A 16-byte truncated SHA-256 checksum over the scoring
+  context and payload, followed by 20 little-endian (u32 document,
+  f32 score) pairs in rank order.
+- 32 ≤ DF ≤ 2²³. A codec byte (0 raw, 1 Zstandard) followed by DF
+  exact lengths in posting order. Values below 255 occupy one byte.
+  Larger values use 255 followed by a little-endian u16. The decoder
+  limits decompression to three bytes per document and requires complete
+  consumption and strictly increasing, in-range posting IDs.
+
+Serve all files from the same authenticated immutable generation.
+See [the remote reader guide](paged-text-wasm.md#sealed-posting-lists).

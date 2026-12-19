@@ -50,3 +50,34 @@ Its temporary lookup is released on return, error, or cancellation.
 Uncovered documents keep the ordinary page path. Use ordinary search
 when no row was published, for structured queries, mapped fields, or
 other ineligible input. A supplied but invalid row returns an error.
+
+## Sealed posting lists
+
+For one immutable, deletion-free segment, call
+`Searcher::write_paged_postings(field, terms, post)` on a native build
+worker. The field must be single-valued plain text with exact lengths.
+Pass new buffered writers in a private staging directory. Finish both,
+assign a new segment ID, regenerate ID-bound store metadata and the
+startup cache, then atomically publish the generation. The operation
+streams the dictionary, copies the encoded blocks and keeps the original
+position offsets and document IDs. It never reads stored documents.
+The ordinary writer remains the default.
+
+The remote reader automatically uses this layout through the normal
+query API. Single-term windows within the first 20 hits can read 176
+bytes after the block list for terms with at least 512 matches. The
+native scorer computes those hits using the original term bytes. The
+reader checks the field, term, BM25 settings, statistics, hit order and
+checksum. Multi-segment and deletion views bypass these rankings. A merge
+copies only the ordinary encoded blocks. Seal its output again to include
+new rankings.
+
+For 32 through 8,388,608 matches, the reader can also obtain the exact
+length of each matching document in posting order. During one replayable
+query, up to 8,388,608 pairs (48 MiB) across all fields and segments and
+64 lists per column may be retained. Duplicates share a list. Completion,
+failure and cancellation drop all of them. Uncovered IDs use the ordinary
+paged column. This optimizes normalization for compounds and phrases,
+without changing how they match or score. It does not bound the cost of
+the actual posting lists, positions or document hydration. Apply request
+and byte limits at the transport boundary.
