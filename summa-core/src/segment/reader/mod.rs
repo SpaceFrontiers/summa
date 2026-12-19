@@ -2892,6 +2892,7 @@ impl SegmentReader {
 
     pub(crate) async fn probe_text_blocks(
         &self,
+        field: Field,
         info: &TermInfo,
         candidates: &[DocId],
         competitive: Option<&(dyn Fn(u32, u32) -> bool + Sync)>,
@@ -2901,7 +2902,7 @@ impl SegmentReader {
             if competitive.is_some() {
                 return Ok(None);
             }
-            return crate::query::impact::probe(self, info, candidates)
+            return crate::query::impact::probe(self, field, info, candidates)
                 .await
                 .map(Some);
         }

@@ -49,6 +49,8 @@ pub(super) struct Pages {
 struct PageSet {
     pages: Vec<Page>,
     posting: Option<PostingLengths>,
+    // A single exact lookup for selective AND, scoped to one scoring pass.
+    probe: Option<(u32, u16)>,
     tails: Vec<(u64, PostingLengths)>,
 }
 
@@ -164,32 +166,57 @@ impl Pages {
         }
     }
 
-    #[inline]
-    fn lookup(&self, doc: u32, state: &mut PageSet) -> u32 {
+    // A missing value is never the provisional u16::MAX used by replayable
+    // scoring. That value is also a valid saturated length.
+    fn resident(doc: u32, state: &mut PageSet) -> Option<u32> {
+        if let Some((id, length)) = state.probe
+            && id == doc
+        {
+            return Some(length.into());
+        }
         if let Some(length) = state.posting.as_mut().and_then(|posting| posting.get(doc)) {
-            return length;
+            return Some(length);
         }
         for (_, posting) in &mut state.tails {
             if let Some(length) = posting.get(doc) {
-                return length;
+                return Some(length);
             }
         }
         let offset = doc as usize * 2;
-        let page = &mut state.pages[offset / PAGE];
-        if let Some(bytes) = &page.data {
+        state.pages[offset / PAGE].data.as_ref().map(|bytes| {
             let i = offset % PAGE;
             u16::from_le_bytes([bytes[i], bytes[i + 1]]) as u32
-        } else {
+        })
+    }
+
+    pub(super) async fn probe_length(&self, doc: u32, fetch: bool) -> io::Result<Option<u32>> {
+        let cached = Self::resident(doc, &mut self.pages.lock());
+        if cached.is_some() || !fetch || REMAINING.get().is_none() {
+            return Ok(cached);
+        }
+        let offset = u64::from(doc) * 2;
+        let bytes = self.handle.read_bytes_range(offset..offset + 2).await?;
+        let length =
+            u16::from_le_bytes(bytes.as_slice().try_into().map_err(|_| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "short document length")
+            })?);
+        self.pages.lock().probe = Some((doc, length));
+        Ok(Some(length.into()))
+    }
+
+    #[inline]
+    fn lookup(&self, doc: u32, state: &mut PageSet) -> u32 {
+        Self::resident(doc, state).unwrap_or_else(|| {
             assert!(
                 REMAINING.get().is_some(),
                 "HTTP lengths require a Searcher query"
             );
             // This pass is discarded. No scores from it may escape.
             self.faulted.store(true, Relaxed);
-            page.missing = true;
+            state.pages[doc as usize * 2 / PAGE].missing = true;
             // A low provisional score keeps competitive pruning conservative.
             u16::MAX as u32
-        }
+        })
     }
 }
 
@@ -265,6 +292,7 @@ impl RemoteColumns<'_> {
                 pages: parking_lot::Mutex::new(PageSet {
                     pages: (0..count).map(|_| Page::default()).collect(),
                     posting: None,
+                    probe: None,
                     tails: Vec::new(),
                 }),
             })),
@@ -332,7 +360,9 @@ struct Cleanup<'a>(&'a NormCache);
 impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
         for column in &self.0.columns {
-            column.pages.lock().tails.clear();
+            let mut pages = column.pages.lock();
+            pages.tails.clear();
+            pages.probe = None;
         }
         trim(&self.0.columns, self.0.keep);
     }

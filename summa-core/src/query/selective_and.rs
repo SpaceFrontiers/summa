@@ -72,7 +72,7 @@ pub(super) async fn execute(
             continue;
         }
         let found = match reader
-            .probe_text_blocks(&metadata[index], &docs, None)
+            .probe_text_blocks(field, &metadata[index], &docs, None)
             .await?
         {
             Some(rows) => docs

@@ -428,7 +428,7 @@ In order, the tail contains the following sections determined by DF.
 Serve all files from the same authenticated immutable generation.
 See [the remote reader guide](paged-text-wasm.md#sealed-posting-lists).
 
-### Opt-in impact postings (IMP1)
+### Opt-in impact postings
 
 External tags 6 and 7 use the same dictionary fields as tags 2 and 3.
 For 32,768 through 134,217,728 postings, the posting extent contains one
@@ -436,13 +436,31 @@ copy of each match. Its only scoring tail is the 176-byte rank section.
 Exact lengths live in the pages. The position file retains document order.
 
 All fixed-width integers are little-endian. The 24-byte header contains
-`IMP1`, u32 DF, u32 document count, u32 prefix capacity (2²¹) and the
+`IMP1` or `IMP2`, u32 DF, u32 document count, u32 prefix capacity (2²¹) and the
 first eight bytes of SHA-256 of the directory. Each 24-byte directory
 entry covers 4,096 rows except the last, which may be short. It gives
 four u32 values (exclusive end relative to the extent, largest document
 ID, first TF and first length), then eight bytes of SHA-256 of the
 encoded page. A length must fit a u16. The directory immediately follows
-the header. The first page starts after the last directory entry.
+the header.
+
+In IMP1 the payload starts directly after the entries. In IMP2 the
+directory ends with one u64 length mask per ranked page in page order.
+The first payload follows the masks. The directory checksum includes
+all masks. Bit `min(length, 63)` is set for every length in that page.
+The shared high bit only indicates possible membership. The writer
+uses the same saturated u16 values as the encoded runs. Readers check
+each first length on open and recompute the mask for every decoded
+ranked page. This adds eight bytes per ranked page, at most 4 KiB
+per list. Residual pages have no masks.
+
+The opt-in writer emits IMP2. Existing IMP1 lists remain readable.
+Both versions use the same term tags, scoring tail and page payload
+encoding. A range reader fetches the IMP2 directory size capped at
+the posting extent, which may include up to 4 KiB of IMP1 payload.
+Older readers reject IMP2 when opening its posting directory. The
+single-term rank shortcut can read the unchanged tail without opening
+the directory. Upgrade readers before publishing a new generation.
 
 The first 512 pages, or the whole list if shorter, are ordered by descending
 unit-IDF BM25 with ties broken by ascending TF, length and document ID.

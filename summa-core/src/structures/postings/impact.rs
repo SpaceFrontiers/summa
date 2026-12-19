@@ -10,6 +10,10 @@ const PREFIX: usize = 512 * BLOCK;
 pub(crate) const MAX_DF: u32 = 1 << 27;
 const HEADER: usize = 24;
 const ENTRY: usize = 24;
+pub(crate) fn length_bit(len: u16) -> u64 {
+    1 << len.min(63)
+}
+
 const MAX_BODY: usize = 16 * BLOCK;
 pub(crate) fn invalid() -> Error {
     Error::Corruption("invalid sealed impact posting".into())
@@ -31,6 +35,8 @@ pub(crate) struct Page {
     pub last: u32,
     pub best_tf: u32,
     pub best_len: u16,
+    // Zero for IMP1 and for residual pages, which route by ID.
+    pub lengths: u64,
     count: usize,
     hash: [u8; 8],
 }
@@ -52,6 +58,7 @@ impl Page {
         let first = rows.len();
         let mut left = self.count;
         let mut last = 0;
+        let mut lengths = 0;
         while left > 0 {
             let tf = u32::try_from(read_vint(&mut input)?).map_err(|_| invalid())?;
             let len = u16::try_from(read_vint(&mut input)?).map_err(|_| invalid())?;
@@ -63,6 +70,7 @@ impl Page {
             {
                 return Err(invalid());
             }
+            lengths |= length_bit(len);
             let mut doc = 0u32;
             for i in 0..n {
                 let delta = u32::try_from(read_vint(&mut input)?).map_err(|_| invalid())?;
@@ -75,28 +83,46 @@ impl Page {
             last = last.max(doc);
             left -= n;
         }
-        if !input.is_empty() || last != self.last || rows.len() != first + self.count {
+        if !input.is_empty()
+            || (self.lengths != 0 && self.lengths != lengths)
+            || last != self.last
+            || rows.len() != first + self.count
+        {
             return Err(invalid());
         }
         Ok(())
     }
 }
-pub(crate) fn directory_size(df: u32) -> Result<usize> {
+fn entries_end(df: u32) -> Result<usize> {
     if !(1..=MAX_DF).contains(&df) {
         return Err(invalid());
     }
     Ok(HEADER + ENTRY * (df as usize).div_ceil(BLOCK))
 }
+fn prefix_pages(df: u32) -> usize {
+    (df as usize).min(PREFIX).div_ceil(BLOCK)
+}
+
+/// One bounded read covers both directory versions. On legacy lists
+/// this can include up to 4 KiB of the first payload.
+pub(crate) fn directory_size(df: u32) -> Result<usize> {
+    Ok(entries_end(df)? + 8 * prefix_pages(df))
+}
+
 pub(crate) struct Layout {
     pub pages: Vec<Page>,
     pub ordered: usize,
 }
 impl Layout {
     pub fn open(raw: &[u8], df: u32, docs: u32, size: u64) -> Result<Self> {
-        let header = directory_size(df)?;
-        if raw.len() != header
-            || &raw[..4] != b"IMP1"
-            || raw[4..8] != df.to_le_bytes()
+        let end = entries_end(df)?;
+        let header = match raw.get(..4) {
+            Some(b"IMP1") => end,
+            Some(b"IMP2") => directory_size(df)?,
+            _ => return Err(invalid()),
+        };
+        let raw = raw.get(..header).ok_or_else(invalid)?;
+        if raw[4..8] != df.to_le_bytes()
             || raw[8..12] != docs.to_le_bytes()
             || raw[12..16] != (PREFIX as u32).to_le_bytes()
             || raw[16..24] != checksum(&raw[HEADER..])
@@ -105,14 +131,19 @@ impl Layout {
             return Err(invalid());
         }
         let mut start = header as u32;
-        let mut pages = Vec::with_capacity((header - HEADER) / ENTRY);
-        let ordered = (df as usize).min(PREFIX).div_ceil(BLOCK);
+        let mut pages = Vec::with_capacity((end - HEADER) / ENTRY);
+        let ordered = prefix_pages(df);
+        let mut masks = raw[end..]
+            .chunks_exact(8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()));
         let mut last_doc = None;
-        for (i, e) in raw[HEADER..].chunks_exact(ENTRY).enumerate() {
+        for (i, e) in raw[HEADER..end].chunks_exact(ENTRY).enumerate() {
             let word = |j: usize| u32::from_le_bytes(e[j..j + 4].try_into().unwrap());
             let (end, last, best_tf) = (word(0), word(4), word(8));
             let best_len = u16::try_from(word(12)).map_err(|_| invalid())?;
-            if end <= start
+            let mask = masks.next();
+            if mask.is_some_and(|m| m & length_bit(best_len) == 0)
+                || end <= start
                 || end - start > MAX_BODY as u32 + 1
                 || last >= docs
                 || best_tf == 0
@@ -129,6 +160,7 @@ impl Layout {
                 last,
                 best_tf,
                 best_len,
+                lengths: mask.unwrap_or_default(),
                 count: BLOCK.min(df as usize - i * BLOCK),
                 hash: e[16..].try_into().unwrap(),
             });
@@ -200,12 +232,7 @@ pub(crate) fn visit(
     docs: u32,
     mut emit: impl FnMut(Row) -> Result<()>,
 ) -> Result<()> {
-    let layout = Layout::open(
-        raw.get(..directory_size(df)?).ok_or_else(invalid)?,
-        df,
-        docs,
-        raw.len() as u64,
-    )?;
+    let layout = Layout::open(raw, df, docs, raw.len() as u64)?;
     let mut prefix = Vec::with_capacity(PREFIX.min(df as usize));
     let mut rest = Vec::with_capacity(BLOCK);
 
