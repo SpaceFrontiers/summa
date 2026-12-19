@@ -300,9 +300,12 @@ impl BloomFilter {
 
     fn dimensions(d: &[u8], serialized_len: usize) -> io::Result<(usize, usize, usize)> {
         let (bits, hashes, words) = validate_bloom_header(d, serialized_len as u64)?;
-        let bits = usize::try_from(bits).map_err(|_| io::Error::new(
-            io::ErrorKind::InvalidData, "Bloom filter bit count exceeds addressable memory",
-        ))?;
+        let bits = usize::try_from(bits).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Bloom filter bit count exceeds addressable memory",
+            )
+        })?;
         Ok((bits, hashes as usize, words as usize))
     }
 
@@ -402,14 +405,23 @@ fn write_bloom_header(
 // narrow the bit count if we actually index the payload in memory.
 fn validate_bloom_header(d: &[u8], len: u64) -> io::Result<(u64, u32, u32)> {
     if d.len() < BLOOM_FILTER_HEADER_SIZE {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Bloom filter data too short"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Bloom filter data too short",
+        ));
     }
     let bits = u64::from_le_bytes(d[..8].try_into().unwrap());
     let hashes = u32::from_le_bytes(d[8..12].try_into().unwrap());
     let words = u32::from_le_bytes(d[12..16].try_into().unwrap());
-    if bits == 0 || !(1..=32).contains(&hashes) || bits.div_ceil(64) != u64::from(words)
-        || len != BLOOM_FILTER_HEADER_SIZE as u64 + u64::from(words) * 8 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "inconsistent bloom filter dimensions"));
+    if bits == 0
+        || !(1..=32).contains(&hashes)
+        || bits.div_ceil(64) != u64::from(words)
+        || len != BLOOM_FILTER_HEADER_SIZE as u64 + u64::from(words) * 8
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "inconsistent bloom filter dimensions",
+        ));
     }
     Ok((bits, hashes, words))
 }
@@ -3056,7 +3068,12 @@ mod tests {
         let mut header = Vec::new();
         let words = num_bits.div_ceil(64);
         write_bloom_header(&mut header, num_bits, BLOOM_HASH_COUNT, words).unwrap();
-        assert_eq!(validate_bloom_header(&header, (header.len() + words*8) as u64).unwrap().0, num_bits as u64);
+        assert_eq!(
+            validate_bloom_header(&header, (header.len() + words * 8) as u64)
+                .unwrap()
+                .0,
+            num_bits as u64
+        );
         assert_eq!(header.len(), BLOOM_FILTER_HEADER_SIZE);
         assert_eq!(
             u64::from_le_bytes(header[0..8].try_into().unwrap()),
