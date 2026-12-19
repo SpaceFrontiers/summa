@@ -768,13 +768,16 @@ impl<D: Directory> SliceCachingDirectory<D> {
         buf.extend_from_slice(&SLICE_CACHE_VERSION.to_le_bytes());
 
         // Count non-empty caches
-        let non_empty: Vec<_> = state
+        let mut non_empty: Vec<_> = state
             .files
             .iter()
             .filter(|(_, fc)| !fc.slices.is_empty())
             .collect();
         buf.extend_from_slice(&(non_empty.len() as u32).to_le_bytes());
 
+        // Hash table iteration order is process-specific. Keep both path
+        // tables stable so identical exports can be reused by digest.
+        non_empty.sort_unstable_by_key(|(path, _)| *path);
         for (path, file_cache) in non_empty {
             // Path
             let path_str = path.to_string_lossy();
@@ -789,7 +792,9 @@ impl<D: Directory> SliceCachingDirectory<D> {
 
         // v2: File sizes section
         buf.extend_from_slice(&(file_sizes.len() as u32).to_le_bytes());
-        for (path, &size) in file_sizes.iter() {
+        let mut sizes: Vec<_> = file_sizes.iter().collect();
+        sizes.sort_unstable_by_key(|(path, _)| *path);
+        for (path, &size) in sizes {
             let path_str = path.to_string_lossy();
             let path_bytes = path_str.as_bytes();
             buf.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
@@ -1433,6 +1438,18 @@ mod tests {
         // Serialize
         let serialized = cached.serialize();
         assert!(!serialized.is_empty());
+
+        // A rebuilt immutable snapshot must have the same content address.
+        let reverse = SliceCachingDirectory::new(ram.clone(), 1024);
+        reverse
+            .read_range(Path::new("file2.bin"), 1..4)
+            .await
+            .unwrap();
+        reverse
+            .read_range(Path::new("file1.bin"), 2..6)
+            .await
+            .unwrap();
+        assert_eq!(reverse.serialize(), serialized);
 
         // Create new cache and deserialize
         let cached2 = SliceCachingDirectory::new(ram.clone(), 1024);

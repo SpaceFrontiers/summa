@@ -42,7 +42,63 @@ pub(super) struct Pages {
     pub(super) avg_len: f32,
     faulted: AtomicBool,
     resident: AtomicUsize,
-    pages: parking_lot::Mutex<Vec<Page>>,
+    pages: parking_lot::Mutex<PageSet>,
+}
+
+#[derive(Debug)]
+struct PageSet {
+    pages: Vec<Page>,
+    posting: Option<PostingLengths>,
+}
+
+#[derive(Debug)]
+struct PostingLengths {
+    ids: Vec<u32>,
+    lengths: Vec<u16>,
+    next: usize,
+}
+
+impl PostingLengths {
+    fn get(&mut self, id: u32) -> Option<u32> {
+        // Scorers normally walk the list in order. Seek only after a skip.
+        if self.ids.get(self.next) != Some(&id) {
+            self.next = self.ids.binary_search(&id).ok()?;
+        }
+        let value = self.lengths[self.next];
+        self.next += 1;
+        Some(value.into())
+    }
+}
+
+pub(crate) struct PostingGuard(Arc<Pages>);
+
+impl Drop for PostingGuard {
+    fn drop(&mut self) {
+        self.0.pages.lock().posting = None;
+    }
+}
+
+impl DocLengths {
+    pub(crate) fn install_posting_lengths(
+        &self,
+        ids: Vec<u32>,
+        lengths: Vec<u16>,
+    ) -> io::Result<PostingGuard> {
+        let remote = self
+            .remote
+            .as_ref()
+            .ok_or_else(|| io::Error::other("expected paged lengths"))?;
+        let mut state = remote.pages.lock();
+        if state.posting.is_some() || ids.len() != lengths.len() {
+            return Err(io::Error::other("invalid concurrent posting lengths"));
+        }
+        state.posting = Some(PostingLengths {
+            ids,
+            lengths,
+            next: 0,
+        });
+        Ok(PostingGuard(Arc::clone(remote)))
+    }
 }
 
 impl Pages {
@@ -64,9 +120,12 @@ impl Pages {
     }
 
     #[inline]
-    fn lookup(&self, doc: u32, pages: &mut [Page]) -> u32 {
+    fn lookup(&self, doc: u32, state: &mut PageSet) -> u32 {
+        if let Some(length) = state.posting.as_mut().and_then(|posting| posting.get(doc)) {
+            return length;
+        }
         let offset = doc as usize * 2;
-        let page = &mut pages[offset / PAGE];
+        let page = &mut state.pages[offset / PAGE];
         if let Some(bytes) = &page.data {
             let i = offset % PAGE;
             u16::from_le_bytes([bytes[i], bytes[i + 1]]) as u32
@@ -150,7 +209,10 @@ impl RemoteColumns<'_> {
                 },
                 faulted: AtomicBool::new(false),
                 resident: AtomicUsize::new(0),
-                pages: parking_lot::Mutex::new((0..count).map(|_| Page::default()).collect()),
+                pages: parking_lot::Mutex::new(PageSet {
+                    pages: (0..count).map(|_| Page::default()).collect(),
+                    posting: None,
+                }),
             })),
         })
     }
@@ -222,7 +284,7 @@ fn trim(columns: &[Arc<Pages>], mut remaining: usize) {
     for remote in columns {
         let reset = remote.resident.load(Relaxed) > remaining;
         if remote.faulted.swap(false, Relaxed) || reset {
-            for page in remote.pages.lock().iter_mut() {
+            for page in remote.pages.lock().pages.iter_mut() {
                 page.missing = false;
                 if reset {
                     page.data = None;
@@ -248,7 +310,7 @@ async fn fill(columns: &[Arc<Pages>], attempts: usize) -> io::Result<bool> {
                 .ok_or_else(|| io::Error::other("norm budget exceeded"))?;
             continue;
         }
-        let mut pages = remote.pages.lock();
+        let pages = &mut remote.pages.lock().pages;
         // Score thresholds can expose more candidates on replay. If a
         // segment repeatedly faults, prefetch the remaining norm ranges.
         if attempts >= 2 && pages.iter().any(|p| p.missing) {
@@ -286,7 +348,7 @@ async fn fill(columns: &[Arc<Pages>], attempts: usize) -> io::Result<bool> {
             .collect();
         let responses = FileHandle::read_many(&reads).await?;
         for ((remote, start, _), bytes) in batch.iter().zip(responses) {
-            let mut pages = remote.pages.lock();
+            let pages = &mut remote.pages.lock().pages;
             for i in (0..bytes.len()).step_by(PAGE) {
                 let page = &mut pages[start + i / PAGE];
                 page.data = Some(bytes.slice(i..(i + PAGE).min(bytes.len())));

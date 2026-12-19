@@ -5,6 +5,7 @@
 
 mod first_pages;
 mod hydration;
+mod posting_lengths;
 pub use hydration::{DOCUMENT_READ_BATCH_SIZE, DocumentReadBatch};
 
 use crate::segment::TermCachePolicy;

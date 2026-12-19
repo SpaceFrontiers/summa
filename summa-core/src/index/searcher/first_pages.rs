@@ -17,7 +17,7 @@ fn invalid() -> Error {
 }
 
 impl<D: Directory> Searcher<D> {
-    fn page_key(&self, query: &str) -> Option<(Field, String)> {
+    pub(super) fn page_key(&self, query: &str) -> Option<(Field, String)> {
         let query = query.trim();
         if query.is_empty()
             || query.len() > 256
