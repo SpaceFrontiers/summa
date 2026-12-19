@@ -299,32 +299,11 @@ impl BloomFilter {
     }
 
     fn dimensions(d: &[u8], serialized_len: usize) -> io::Result<(usize, usize, usize)> {
-        if d.len() < BLOOM_FILTER_HEADER_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Bloom filter data too short",
-            ));
-        }
-        let num_bits =
-            usize::try_from(u64::from_le_bytes(d[0..8].try_into().unwrap())).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Bloom filter bit count exceeds addressable memory",
-                )
-            })?;
-        let num_hashes = u32::from_le_bytes(d[8..12].try_into().unwrap()) as usize;
-        let num_words = u32::from_le_bytes(d[12..16].try_into().unwrap()) as usize;
-
-        validate_bloom_header(serialized_len, num_bits, num_hashes, num_words)?;
-        let expected_len = BLOOM_FILTER_HEADER_SIZE + num_words * 8;
-        if serialized_len != expected_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Bloom filter data truncated",
-            ));
-        }
-
-        Ok((num_bits, num_hashes, num_words))
+        let (bits, hashes, words) = validate_bloom_header(d, serialized_len as u64)?;
+        let bits = usize::try_from(bits).map_err(|_| io::Error::new(
+            io::ErrorKind::InvalidData, "Bloom filter bit count exceeds addressable memory",
+        ))?;
+        Ok((bits, hashes as usize, words as usize))
     }
 
     /// Serialized header + word bytes.
@@ -419,37 +398,20 @@ fn write_bloom_header(
     Ok(())
 }
 
-fn validate_bloom_header(
-    data_len: usize,
-    num_bits: usize,
-    num_hashes: usize,
-    num_words: usize,
-) -> io::Result<()> {
-    if num_bits == 0 || num_hashes == 0 || num_hashes > 32 || num_words == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid bloom filter parameters",
-        ));
+// A skipped filter can have more bits than fit in wasm32 usize. Only
+// narrow the bit count if we actually index the payload in memory.
+fn validate_bloom_header(d: &[u8], len: u64) -> io::Result<(u64, u32, u32)> {
+    if d.len() < BLOOM_FILTER_HEADER_SIZE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Bloom filter data too short"));
     }
-    let word_bytes = num_words
-        .checked_mul(8)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bloom filter size overflow"))?;
-    let expected_len = BLOOM_FILTER_HEADER_SIZE
-        .checked_add(word_bytes)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bloom filter size overflow"))?;
-    let capacity_bits = num_words
-        .checked_mul(64)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bloom filter size overflow"))?;
-    if expected_len > data_len
-        || num_bits > capacity_bits
-        || num_bits <= capacity_bits.saturating_sub(64)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "inconsistent bloom filter dimensions",
-        ));
+    let bits = u64::from_le_bytes(d[..8].try_into().unwrap());
+    let hashes = u32::from_le_bytes(d[8..12].try_into().unwrap());
+    let words = u32::from_le_bytes(d[12..16].try_into().unwrap());
+    if bits == 0 || !(1..=32).contains(&hashes) || bits.div_ceil(64) != u64::from(words)
+        || len != BLOOM_FILTER_HEADER_SIZE as u64 + u64::from(words) * 8 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "inconsistent bloom filter dimensions"));
     }
-    Ok(())
+    Ok((bits, hashes, words))
 }
 
 /// Compute bloom filter hash pair for a key (standalone, no BloomFilter needed).
@@ -2043,13 +2005,7 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
                 directory.slice(split..directory.len()),
             )?)
         } else {
-            let size = usize::try_from(bloom_len).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "bloom filter exceeds address space",
-                )
-            })?;
-            BloomFilter::dimensions(&directory.as_slice()[split..], size)?;
+            validate_bloom_header(&directory.as_slice()[split..], bloom_len)?;
             if remote {
                 // None always goes through the exact block index, including
                 // for multi-key lookup. A read failure still fails the query.
@@ -3098,7 +3054,9 @@ mod tests {
     fn bloom_header_preserves_bit_counts_above_u32() {
         let num_bits = u32::MAX as usize + 1;
         let mut header = Vec::new();
-        write_bloom_header(&mut header, num_bits, BLOOM_HASH_COUNT, 1).unwrap();
+        let words = num_bits.div_ceil(64);
+        write_bloom_header(&mut header, num_bits, BLOOM_HASH_COUNT, words).unwrap();
+        assert_eq!(validate_bloom_header(&header, (header.len() + words*8) as u64).unwrap().0, num_bits as u64);
         assert_eq!(header.len(), BLOOM_FILTER_HEADER_SIZE);
         assert_eq!(
             u64::from_le_bytes(header[0..8].try_into().unwrap()),
