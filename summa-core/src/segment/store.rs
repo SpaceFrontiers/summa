@@ -9,7 +9,9 @@
 //! Writer stores documents in compressed blocks.
 //! Reader only loads index into memory, blocks are loaded on-demand.
 
+mod directory;
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use directory::StoreIndex;
 #[cfg(feature = "native")]
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
@@ -741,6 +743,7 @@ pub(crate) struct StoreBlockIndex {
 // Separate columns keep the binary-search keys dense and avoid u64 padding.
 #[derive(Default)]
 struct BlockDirectory {
+    base: (u32, u64),
     docs: Vec<u32>,
     offsets: Vec<u64>,
 }
@@ -748,7 +751,7 @@ struct BlockDirectory {
 impl BlockDirectory {
     fn block(&self, i: usize) -> StoreBlockIndex {
         let (first_doc_id, offset) = if i == 0 {
-            (0, 0)
+            self.base
         } else {
             (self.docs[i - 1], self.offsets[i - 1])
         };
@@ -769,7 +772,7 @@ impl BlockDirectory {
 pub struct AsyncStoreReader {
     /// FileHandle for the data portion - fetches ranges on demand
     data_slice: FileHandle,
-    index: BlockDirectory,
+    index: StoreIndex,
     num_docs: u32,
     /// Optional compression dictionary
     dict: Option<CompressionDict>,
@@ -903,12 +906,14 @@ impl Drop for AsyncStoreReader {
 /// Query-local compressed read-ahead; decoded blocks still use SharedStoreCache.
 #[derive(Default)]
 pub(crate) struct PreparedStoreReads {
+    resolved: Vec<StoreBlockIndex>,
     blocks: Vec<(u32, crate::directories::OwnedBytes)>,
 }
 
 /// Store-owned block plan; the directory layer executes plans from all segments
 /// together under one byte and concurrency budget.
 pub(crate) struct StoreReadPlan<'a> {
+    resolved: Vec<StoreBlockIndex>,
     data: &'a FileHandle,
     blocks: Vec<(u32, std::ops::Range<u64>)>,
 }
@@ -925,6 +930,7 @@ impl StoreReadPlan<'_> {
         bytes: &mut std::vec::IntoIter<crate::directories::OwnedBytes>,
     ) -> PreparedStoreReads {
         PreparedStoreReads {
+            resolved: self.resolved,
             blocks: self
                 .blocks
                 .into_iter()
@@ -1077,93 +1083,14 @@ impl AsyncStoreReader {
             ));
         }
 
-        // A remote publisher may supply the same directory as pairs of
-        // unsigned varints. The segment still includes its v3 store.
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid store directory");
-        let size = (index_end - index_start)
-            .checked_sub(4)
-            .ok_or_else(invalid)?;
-        let count = size / 20;
-        if size % 20 != 0 || count > u64::from(num_docs) {
-            return Err(invalid());
-        }
-        let packed = compact.is_some();
-        let index_bytes = if let Some(handle) = compact {
-            // SD01, segment ID, block count, then two 1..5-byte u32s per block.
-            if !(24 + count * 2..=24 + count * 10).contains(&handle.len()) {
-                return Err(invalid());
-            }
-            handle.read_bytes_range(0..handle.len()).await?
-        } else {
-            file_handle.read_bytes_range(index_start..index_end).await?
-        };
-        let mut reader = index_bytes.as_slice();
-        if packed
-            && (reader.read_u32::<LittleEndian>()? != u32::from_le_bytes(*b"SD01")
-                || reader.read_u128::<LittleEndian>()? != segment_namespace)
-        {
-            return Err(invalid());
-        }
-        if u64::from(reader.read_u32::<LittleEndian>()?) != count {
-            return Err(invalid());
-        }
-        let num_blocks = usize::try_from(count).map_err(|_| invalid())?;
-        let mut index = BlockDirectory::default();
-        index
-            .docs
-            .try_reserve_exact(num_blocks)
-            .map_err(|_| invalid())?;
-        index
-            .offsets
-            .try_reserve_exact(num_blocks)
-            .map_err(|_| invalid())?;
-        let mut expected_doc = 0u32;
-        let mut expected_offset = 0u64;
-
-        for _ in 0..num_blocks {
-            let (first_doc_id, offset, length, num_docs_in_block) = if packed {
-                let mut next = || -> io::Result<u32> {
-                    u32::try_from(crate::structures::read_vint(&mut reader)?).map_err(|_| invalid())
-                };
-                (expected_doc, expected_offset, next()?, next()?)
-            } else {
-                (
-                    reader.read_u32::<LittleEndian>()?,
-                    reader.read_u64::<LittleEndian>()?,
-                    reader.read_u32::<LittleEndian>()?,
-                    reader.read_u32::<LittleEndian>()?,
-                )
-            };
-
-            let end = offset.checked_add(length as u64).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "store block range overflow")
-            })?;
-            if first_doc_id != expected_doc
-                || length == 0
-                || num_docs_in_block == 0
-                || offset != expected_offset
-                || end > data_end_offset
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "store block index is inconsistent",
-                ));
-            }
-            expected_doc = expected_doc.checked_add(num_docs_in_block).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "store document count overflow")
-            })?;
-            expected_offset = end;
-
-            index.docs.push(expected_doc);
-            index.offsets.push(end);
-        }
-
-        if !reader.is_empty() || expected_doc != num_docs || expected_offset != data_end_offset {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "store footer totals do not match its block index",
-            ));
-        }
+        let index = StoreIndex::open(
+            file_handle.slice(index_start..index_end),
+            compact,
+            segment_namespace,
+            num_docs,
+            data_end_offset,
+        )
+        .await?;
 
         // Create lazy slice for data portion only
         let data_slice = file_handle.slice(0..data_end_offset);
@@ -1184,15 +1111,17 @@ impl AsyncStoreReader {
     }
 
     /// Export this segment's validated block directory as an optional .sdir file.
-    pub fn write_compact_directory(&self, mut out: impl Write) -> io::Result<()> {
-        out.write_all(b"SD01")?;
-        out.write_all(&self.cache_namespace.segment.to_le_bytes())?;
-        out.write_all(&(self.index.docs.len() as u32).to_le_bytes())?;
-        for block in self.index.iter() {
-            crate::structures::write_vint(&mut out, u64::from(block.length))?;
-            crate::structures::write_vint(&mut out, u64::from(block.num_docs))?;
-        }
-        Ok(())
+    pub fn write_compact_directory(&self, out: impl Write) -> io::Result<()> {
+        self.index
+            .resident()?
+            .write(self.cache_namespace.segment, false, out)
+    }
+
+    /// Export SD02 for stores with more than 512 blocks. Smaller stores keep SD01.
+    pub fn write_paged_directory(&self, out: impl Write) -> io::Result<()> {
+        self.index
+            .resident()?
+            .write(self.cache_namespace.segment, true, out)
     }
 
     /// Number of documents
@@ -1245,7 +1174,12 @@ impl AsyncStoreReader {
             return Ok(None);
         }
         let t = crate::observe::Timer::start();
-        let entry = self.find_block(doc_id)?;
+        let entry = match reads.resolved.iter().find(|entry| {
+            doc_id >= entry.first_doc_id && doc_id - entry.first_doc_id < entry.num_docs
+        }) {
+            Some(entry) => entry.clone(),
+            None => self.find_block(doc_id).await?,
+        };
         let compressed = reads
             .blocks
             .iter()
@@ -1260,7 +1194,7 @@ impl AsyncStoreReader {
 
     /// Prepare unique lazy cache misses within the caller's remaining byte budget.
     /// Mapped views deliberately retain the allocation-free demand-read path.
-    pub(crate) fn plan_reads(
+    pub(crate) async fn plan_reads(
         &self,
         docs: &[DocId],
         remaining: &mut usize,
@@ -1274,15 +1208,19 @@ impl AsyncStoreReader {
         if self.data_slice.is_sync() {
             return Ok(StoreReadPlan {
                 data: &self.data_slice,
+                resolved: Vec::new(),
                 blocks: Vec::new(),
             });
         }
-        let mut entries = Vec::with_capacity(docs.len());
-        for &doc in docs {
-            if doc >= self.num_docs {
-                continue;
-            }
-            let entry = self.find_block(doc)?;
+        let live = docs.iter().copied().filter(|&doc| doc < self.num_docs);
+        let resolved = match &self.index {
+            StoreIndex::Resident(index) => live
+                .map(|doc| index.find(doc))
+                .collect::<io::Result<Vec<_>>>()?,
+            StoreIndex::Paged(index) => index.resolve(&live.collect::<Vec<_>>()).await?,
+        };
+        let mut entries = Vec::with_capacity(resolved.len());
+        for entry in &resolved {
             if entries
                 .iter()
                 .any(|e: &StoreBlockIndex| e.first_doc_id == entry.first_doc_id)
@@ -1301,7 +1239,7 @@ impl AsyncStoreReader {
                 continue;
             } // Demand read, never drop a document.
             *remaining -= bytes;
-            entries.push(entry);
+            entries.push(entry.clone());
         }
         entries.sort_unstable_by_key(|entry| entry.offset);
         let blocks = entries
@@ -1317,21 +1255,18 @@ impl AsyncStoreReader {
             })
             .collect::<io::Result<Vec<_>>>()?;
         Ok(StoreReadPlan {
+            resolved,
             data: &self.data_slice,
             blocks,
         })
     }
 
     /// Find the block index entry and load/cache the block for a given doc_id
-    fn find_block(&self, doc_id: DocId) -> io::Result<StoreBlockIndex> {
-        let i = self.index.docs.partition_point(|&end| end <= doc_id);
-        if i == self.index.docs.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Doc not found in index",
-            ));
+    async fn find_block(&self, doc_id: DocId) -> io::Result<StoreBlockIndex> {
+        match &self.index {
+            StoreIndex::Resident(index) => index.find(doc_id),
+            StoreIndex::Paged(index) => index.find(doc_id).await,
         }
-        Ok(self.index.block(i))
     }
 
     async fn load_block(
@@ -1684,7 +1619,7 @@ impl<'a, W: Write> StoreMerger<'a, W> {
     ) -> io::Result<()> {
         let dict = store.dict();
         let data_slice = store.data_slice();
-        let blocks = store.index.iter();
+        let blocks = store.index.resident()?.iter();
 
         for block in blocks {
             if cancellation
@@ -1767,6 +1702,7 @@ impl<'a, W: Write> StoreMerger<'a, W> {
     ) -> io::Result<()> {
         if store
             .index
+            .resident()?
             .docs
             .len()
             .saturating_mul(std::mem::size_of::<StoreBlockIndex>())
@@ -1776,7 +1712,7 @@ impl<'a, W: Write> StoreMerger<'a, W> {
                 "store compaction directory exceeds scratch budget",
             ));
         }
-        for entry in store.index.iter() {
+        for entry in store.index.resident()?.iter() {
             if cancellation.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
@@ -1877,9 +1813,13 @@ impl<'a, W: Write> StoreMerger<'a, W> {
 }
 
 impl AsyncStoreReader {
-    /// Get raw block metadata for merging (without loading block data)
-    pub fn raw_blocks(&self) -> Vec<RawStoreBlock> {
-        self.index
+    /// Get raw block metadata for merging without reading payloads.
+    /// Returns `Unsupported` for a paged remote directory. Reopen the
+    /// ordinary store without compact metadata for maintenance.
+    pub fn raw_blocks(&self) -> io::Result<Vec<RawStoreBlock>> {
+        Ok(self
+            .index
+            .resident()?
             .iter()
             .map(|entry| RawStoreBlock {
                 first_doc_id: entry.first_doc_id,
@@ -1887,7 +1827,7 @@ impl AsyncStoreReader {
                 offset: entry.offset,
                 length: entry.length,
             })
-            .collect()
+            .collect())
     }
 
     /// Get the data slice for raw block access
@@ -2022,8 +1962,14 @@ mod tests {
             )
         };
         let compact = reopen(bytes.clone()).await.unwrap();
-        assert_eq!(compact.index.docs, original.index.docs);
-        assert_eq!(compact.index.offsets, original.index.offsets);
+        assert_eq!(
+            compact.index.resident().unwrap().docs,
+            original.index.resident().unwrap().docs
+        );
+        assert_eq!(
+            compact.index.resident().unwrap().offsets,
+            original.index.resident().unwrap().offsets
+        );
         for offset in [0, 4, 20, 24, bytes.len() - 1] {
             let mut damaged = bytes.clone();
             damaged[offset] ^= 1;
@@ -2034,12 +1980,107 @@ mod tests {
     }
 
     #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn paged_directory_reads_only_selected_leaves_and_rejects_corruption() {
+        use crate::directories::OwnedBytes;
+        let docs = vec![vec![7; STORE_BLOCK_SIZE]; 1027];
+        let data = FileHandle::from_bytes(OwnedBytes::new(raw_store_bytes(
+            1,
+            CompressionLevel::FAST,
+            &docs,
+        )));
+        let cache = Arc::new(SharedStoreCache::new(0));
+        let original = AsyncStoreReader::open(data.clone(), 0, 42, cache.clone())
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        original.write_paged_directory(&mut raw).unwrap();
+        let data = FileHandle::lazy(
+            data.len(),
+            Arc::new(move |range| {
+                let bytes = data.read_bytes_range_sync(range);
+                Box::pin(async move { bytes })
+            }),
+        );
+        let ranges = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let reopen = |bytes: Vec<u8>| {
+            let ranges = ranges.clone();
+            let handle = FileHandle::from_bytes(OwnedBytes::new(bytes));
+            let lazy = FileHandle::lazy(
+                handle.len(),
+                Arc::new(move |range| {
+                    ranges.lock().push(range.clone());
+                    let bytes = handle.read_bytes_range_sync(range);
+                    Box::pin(async move { bytes })
+                }),
+            );
+            AsyncStoreReader::open_with_directory(data.clone(), 0, 42, cache.clone(), Some(lazy))
+        };
+        let paged = reopen(raw.clone()).await.unwrap();
+        assert_eq!(ranges.lock().as_slice(), std::slice::from_ref(&(0..136)));
+        ranges.lock().clear();
+        let mut remaining = FileHandle::MAX_BATCH_BYTES;
+        let plan = paged
+            .plan_reads(&[1026, 0, 1, 0, 1027], &mut remaining)
+            .await
+            .unwrap();
+        assert_eq!(plan.requests().count(), 3);
+        assert_eq!(ranges.lock().len(), 2);
+        let mut legacy = Vec::new();
+        original.write_compact_directory(&mut legacy).unwrap();
+        let resident = reopen(legacy).await.unwrap();
+        assert_eq!(resident.raw_blocks().unwrap().len(), 1027);
+        assert!(paged.raw_blocks().is_err());
+        for doc in [0, 511, 512, 1023, 1024, 1026] {
+            let expected = original.find_block(doc).await.unwrap();
+            let entry = paged.find_block(doc).await.unwrap();
+            assert_eq!(
+                (
+                    entry.first_doc_id,
+                    entry.num_docs,
+                    entry.offset,
+                    entry.length
+                ),
+                (
+                    expected.first_doc_id,
+                    expected.num_docs,
+                    expected.offset,
+                    expected.length
+                )
+            );
+        }
+        for offset in [0, 4, 20, 24, 40, 135] {
+            let mut bad = raw.clone();
+            bad[offset] ^= 1;
+            assert!(reopen(bad).await.is_err());
+        }
+        let mut bad = raw.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        let damaged = reopen(bad).await.unwrap();
+        damaged.find_block(0).await.unwrap();
+        assert!(damaged.find_block(1026).await.is_err());
+        // Even with valid checksums the leaf must account for the
+        // exact number of documents and bytes advertised by its row.
+        use sha2::{Digest, Sha256};
+        let mut bad = raw.clone();
+        *bad.last_mut().unwrap() = 2;
+        let start = 136 + u32::from_le_bytes(bad[84..88].try_into().unwrap()) as usize;
+        let hash = Sha256::digest(&bad[start..]);
+        bad[120..136].copy_from_slice(&hash[..16]);
+        let hash = Sha256::digest(&bad[40..136]);
+        bad[24..40].copy_from_slice(&hash[..16]);
+        assert!(reopen(bad).await.unwrap().find_block(1026).await.is_err());
+        raw.pop();
+        assert!(reopen(raw).await.is_err());
+    }
+
+    #[cfg(feature = "native")]
     async fn prepare_store_reads(
         reader: &AsyncStoreReader,
         ids: &[DocId],
         remaining: &mut usize,
     ) -> io::Result<PreparedStoreReads> {
-        let plan = reader.plan_reads(ids, remaining)?;
+        let plan = reader.plan_reads(ids, remaining).await?;
         let requests: Vec<_> = plan.requests().collect();
         let mut bytes = FileHandle::read_many(&requests).await?.into_iter();
         Ok(plan.complete(&mut bytes))

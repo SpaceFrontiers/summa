@@ -51,6 +51,53 @@ Uncovered documents keep the ordinary page path. Use ordinary search
 when no row was published, for structured queries, mapped fields, or
 other ineligible input. A supplied but invalid row returns an error.
 
+## Paged store directories
+
+To avoid loading every stored-document offset when a remote index opens,
+export `segment.store().write_paged_directory(writer)` into the existing
+`.sdir` part. Use a private staging path and publish it together with
+the matching v3 store and regenerated startup cache. Enable
+`set_compact_metadata(true)` before loading a remote index. The normal
+v3 writer is unchanged. A missing part selects the native directory.
+A present, malformed part fails the operation.
+
+Up to 512 blocks the writer uses SD01. Larger exports use SD02. Old
+readers reject SD02. Upgrade them first, or keep exporting SD01 with
+`write_compact_directory`. A new reader can encounter either format.
+Large legacy SD01 parts require an extra prefix probe without a warm
+slice cache. This does not change the stored document or posting bytes.
+
+All integers below are unsigned little-endian. Each digest is the first
+16 bytes of SHA-256. Serve all parts from one authenticated immutable
+snapshot. Digests only check consistency within that snapshot.
+
+* The 40-byte header holds `SD02`, the u128 segment ID, u32 block count,
+  and digest of the complete routing table. The count must match the
+  v3 directory extent.
+* Each 32-byte row covers 512 consecutive blocks except the last, which
+  can be shorter. It records three exclusive ends (u32 document ID,
+  u64 byte offset in the store, u32 byte offset relative to the leaf
+  area) followed by the digest of that leaf. The first row starts at
+  three implicit zeros. The leaf area follows the last row.
+* Leaves store the same unsigned varint pairs as SD01, compressed
+  block length followed by document count. A leaf is at most 5,120
+  bytes. The reader checks its digest, consumes exactly the expected
+  pairs, and verifies that both cumulative totals reach its row ends.
+
+Open reads the routing table and header in one range, capped at 32 MiB.
+A lookup reads a single leaf before requesting the document block.
+The slice cache owns leaf reuse. Batch preparation reads each needed
+leaf once per segment, under the existing 32-address limit. At most
+160 KiB of directory reads precede the 8 MiB payload allowance. Resolved
+block addresses stay in the batch. No per-segment decoded leaf cache
+is allocated.
+
+Whole-store maintenance requires the ordinary store index. Rust callers
+of `AsyncStoreReader::raw_blocks` and `SegmentReader::store_raw_blocks`
+must now handle an `io::Result`. They return `Unsupported` on a paged
+directory. Reopen with compact metadata disabled before merging,
+diagnosing or exporting that directory again.
+
 ## Sealed posting lists
 
 For one immutable, deletion-free segment, call
