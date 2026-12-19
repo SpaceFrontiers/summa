@@ -103,17 +103,15 @@ pub(in crate::query) async fn rank_impact(
         return Ok(None);
     }
     PhraseQuery::validate_positions(reader.schema(), field)?;
-    let mut infos = Vec::new();
+    let Some(infos) = super::super::impact::term_infos(reader, field, &q.terms).await? else {
+        return Ok(None);
+    };
     let mut idf = 0.;
-    for key in &q.terms {
-        let Some(info) = reader.text_term_info(field, key).await? else {
-            return Ok(None);
-        };
-        if !info.is_impact() || info.position_info().is_none() {
+    for (key, info) in q.terms.iter().zip(&infos) {
+        if info.position_info().is_none() {
             return Ok(None);
         }
         idf += term::compute_term_idf_from_df(info.doc_freq(), field, reader, None, key).0;
-        infos.push(info);
     }
     let small = usize::from(infos[1].doc_freq() < infos[0].doc_freq());
     if infos[small].doc_freq() > 2 << 20 || infos[1 - small].doc_freq() > 10 << 20 {

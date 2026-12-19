@@ -147,6 +147,33 @@ fn charge(left: &mut usize, blocks: usize) -> Result<()> {
     Ok(())
 }
 
+// Poll independent paged lookups together so range transports can batch
+// both the fences and the data blocks. Flat dictionaries may belong to
+// ordinary indexes, where the first term can rule out the impact path.
+pub(super) async fn term_infos(
+    reader: &SegmentReader,
+    field: crate::dsl::Field,
+    keys: &[Vec<u8>],
+) -> Result<Option<Vec<TermInfo>>> {
+    use futures::{StreamExt, stream};
+    let width = if reader.has_paged_terms() {
+        MAX_TERMS
+    } else {
+        1
+    };
+    let mut reads = stream::iter(keys)
+        .map(|key| reader.text_term_info(field, key))
+        .buffered(width);
+    let mut infos = Vec::with_capacity(keys.len());
+    while let Some(item) = reads.next().await {
+        let Some(info) = item?.filter(TermInfo::is_impact) else {
+            return Ok(None);
+        };
+        infos.push(info);
+    }
+    Ok(Some(infos))
+}
+
 pub(crate) async fn rank(
     reader: &SegmentReader,
     query: &dyn Query,
@@ -165,7 +192,7 @@ pub(crate) async fn rank(
     if !(2..=MAX_TERMS).contains(&children.len()) {
         return Ok(None);
     }
-    let mut input = Vec::new();
+    let mut keys = Vec::with_capacity(children.len());
     let mut field = None;
     for child in children {
         let QueryDecomposition::TextTerm(term) = child.decompose() else {
@@ -179,34 +206,32 @@ pub(crate) async fn rank(
             return Ok(None);
         }
         field = Some(term.field);
-        let Some(info) = reader.text_term_info(term.field, &term.term).await? else {
-            return Ok(None);
-        };
-        if !info.is_impact() {
-            return Ok(None);
-        }
-        input.push((info, term.term));
+        keys.push(term.term);
     }
     let field = field.unwrap();
+    let Some(infos) = term_infos(reader, field, &keys).await? else {
+        return Ok(None);
+    };
     let params = Bm25Params::for_field(reader.schema(), field);
     let avg = reader.avg_field_len(field);
-    let mut terms = futures::future::try_join_all(input.iter().map(|(info, key)| async move {
-        let (tail, term) = futures::try_join!(
-            reader.checked_rank_tail(field, key, info),
-            Term::open(
-                reader,
-                info,
-                Weight {
-                    params,
-                    avg,
-                    idf: bm25_idf(info.doc_freq() as f32, reader.text_corpus_size(field)),
-                },
-            )
-        )?;
-        tail.ok_or_else(invalid)?;
-        Ok::<_, Error>(term)
-    }))
-    .await?;
+    let mut terms =
+        futures::future::try_join_all(infos.iter().zip(&keys).map(|(info, key)| async move {
+            let (tail, term) = futures::try_join!(
+                reader.checked_rank_tail(field, key, info),
+                Term::open(
+                    reader,
+                    info,
+                    Weight {
+                        params,
+                        avg,
+                        idf: bm25_idf(info.doc_freq() as f32, reader.text_corpus_size(field)),
+                    },
+                )
+            )?;
+            tail.ok_or_else(invalid)?;
+            Ok::<_, Error>(term)
+        }))
+        .await?;
     let mut left = MAX_ROWS;
     let mut heap = ScoreCollector::new(k);
     loop {

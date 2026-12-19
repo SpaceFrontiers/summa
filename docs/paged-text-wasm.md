@@ -185,3 +185,49 @@ limits an individual impact list to 2²³ rows. Exceeding a working budget
 returns a query error. These limits do not replace the transport's byte
 and request limits. A caller that needs deeper pages or complete counts
 should budget for a conventional scan.
+
+## Paged term routing
+
+`SSTableWriter::finish_paged` opts into STB6 above 128 blocks.
+`Searcher::write_impact_postings` uses it for the sealed term table and
+disables Bloom construction. The ordinary writer and
+`write_paged_postings` keep STB5. Both formats open through the same reader
+automatically. Upgrade readers before sealing a new immutable generation
+and regenerate its startup cache. Older readers reject STB6. Never
+substitute a new table under an existing cache or segment identity.
+
+STB6 retains STB5's independently compressed data blocks, optional Zstd
+dictionary and 37-byte little-endian footer. The magic is 0x53544236.
+Offset 0 of the footer is the end of the data blocks. Offset 16 now
+records the start of the root. The pages sit between those two offsets.
+The root ends at the dictionary or the footer. No Bloom filter is stored.
+
+* Each page uses the existing mmap block index encoding with 128 fences
+  (possibly fewer on the last page). Block addresses are relative to the
+  start of that group's data. Keys use prefix compression with restarts.
+* The root begins with a u32 block count. Each group records the length
+  of its first key (u32), that key, the first data offset (u64), the
+  exclusive page end (u64), and a 16-byte digest of the page. Both
+  offsets are absolute. The root ends with its own 16-byte digest.
+  Digests are the first 16 bytes of SHA-256. The enclosing immutable
+  snapshot still needs authentication.
+* Open verifies the root and monotone fences. A page read checks its
+  digest, block count, first key, next key boundary and exact coverage of
+  the group's data extent before exposing a result. Errors propagate.
+  Maximums are 16 MiB for a root, 64 KiB for an encoded page and for the
+  sum of source key lengths in a group, and 4 KiB for a fence key.
+  An oversized export fails. Discard the staged output and use STB5.
+* Each table keeps one decoded page for scans. The slice cache can retain
+  other page bytes within its existing budget. A cold point lookup adds
+  one dependent range before the existing data block. Batched lookups
+  order keys by page and restore input order. Whole-table leading
+  prefetch skips STB6. Iteration and bounded prefix scans use demand reads.
+  Synchronous queries require an inline file handle.
+
+On STB6, the impact scorer polls dictionary lookups concurrently for
+eligible Boolean top-k queries (up to eight terms) and exact two-term
+phrases. This lets a range transport combine same-file requests for
+independent terms. Results are consumed in query order. The transport
+controls deduplication and batching. Cached or out-of-phase reads can
+change the number of requests. Flat tables retain sequential eligibility
+checks. The posting, position and scoring budgets are unchanged.
