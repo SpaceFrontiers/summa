@@ -31,6 +31,14 @@ impl Weight {
     }
 }
 
+async fn open_layout(reader: &SegmentReader, info: &TermInfo) -> Result<(u64, Layout)> {
+    let (base, len) = info.external_info().ok_or_else(invalid)?;
+    let size = (impact::directory_size(info.doc_freq())? as u64).min(len);
+    let bytes = reader.read_postings(base, size).await?;
+    let layout = Layout::open(&bytes, info.doc_freq(), reader.num_docs(), len)?;
+    Ok((base, layout))
+}
+
 struct Term {
     base: u64,
     layout: Layout,
@@ -41,13 +49,7 @@ struct Term {
 }
 impl Term {
     async fn open(reader: &SegmentReader, info: &TermInfo, weight: Weight) -> Result<Self> {
-        let (base, len) = info.external_info().ok_or_else(invalid)?;
-        let size = impact::directory_size(info.doc_freq())?;
-        if size as u64 > len {
-            return Err(invalid());
-        }
-        let bytes = reader.read_postings(base, size as u64).await?;
-        let layout = Layout::open(&bytes, info.doc_freq(), reader.num_docs(), len)?;
+        let (base, layout) = open_layout(reader, info).await?;
         let mut prev = f32::INFINITY;
         for (i, page) in layout.pages.iter().enumerate() {
             let s = weight.upper(page);
@@ -476,10 +478,58 @@ async fn read_pages(
     Ok(())
 }
 
+/// Equal first keys on consecutive ranked pages prove that the earlier
+/// page contains a single (TF, length) run, in ascending document order.
+/// Never use this inference across the boundary into the residual pages.
+fn prefix_spans(pages: &[Page], docs: &[u32], lengths: u64) -> Vec<Range<usize>> {
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut bytes = 0;
+    for (i, p) in pages.iter().enumerate() {
+        if p.last < docs[0] || (p.lengths != 0 && p.lengths & lengths == 0) {
+            continue;
+        }
+        let same = |q: &Page| (q.best_tf, q.best_len) == (p.best_tf, p.best_len);
+        if pages.get(i + 1).is_some_and(same) {
+            let start = if i > 0 && same(&pages[i - 1]) {
+                docs.partition_point(|&d| d <= pages[i - 1].last)
+            } else {
+                0
+            };
+            if docs.get(start).is_none_or(|&d| d > p.last)
+                || impact::length_bit(p.best_len) & lengths == 0
+            {
+                continue;
+            }
+        }
+        bytes += p.end - p.start;
+        if let Some(prev) = spans.last_mut()
+            && prev.end == i
+        {
+            prev.end += 1;
+        } else {
+            spans.push(i..i + 1);
+        }
+    }
+    // Sparse probes fit in one small concurrent batch. For scattered or
+    // dense candidates keep the largest gap open, covering the remainder
+    // in at most two spans (each still subject to MAX_RANGE).
+    if spans.len() > 2 && (spans.len() > 8 || bytes > 512 << 10) {
+        let split = (1..spans.len())
+            .max_by_key(|&i| pages[spans[i].start].start - pages[spans[i - 1].end - 1].end)
+            .unwrap();
+        return vec![
+            spans[0].start..spans[split - 1].end,
+            spans[split].start..spans.last().unwrap().end,
+        ];
+    }
+    spans
+}
+
 /// A rare lead already gives us the complete set of possible document IDs.
 /// The ranked prefix overlaps every ID range, but residual pages are disjoint.
 pub(crate) async fn probe(
     reader: &SegmentReader,
+    field: crate::Field,
     info: &TermInfo,
     docs: &[u32],
 ) -> Result<Vec<(u32, u32)>> {
@@ -489,33 +539,52 @@ pub(crate) async fn probe(
     if docs.windows(2).any(|p| p[0] >= p[1]) {
         return Err(invalid());
     }
-    let (base, len) = info.external_info().ok_or_else(invalid)?;
-    let size = impact::directory_size(info.doc_freq())?;
-    if size as u64 > len {
-        return Err(invalid());
+    let (base, layout) = open_layout(reader, info).await?;
+    let prefix = &layout.pages[..layout.ordered];
+    let mut lengths = u64::MAX;
+    if prefix[0].lengths != 0
+        && let Some(norms) = reader.doc_lengths(field)
+    {
+        lengths = 0;
+        for &doc in docs {
+            let Some(len) = norms.probe_length(doc, docs.len() == 1).await? else {
+                // A missing norm must never rule out a candidate.
+                lengths = u64::MAX;
+                break;
+            };
+            lengths |= impact::length_bit(len);
+        }
     }
-    let raw = reader.read_postings(base, size as u64).await?;
-    let layout = Layout::open(&raw, info.doc_freq(), reader.num_docs(), len)?;
-    let mut found = Vec::new();
-    let mut filter = |_: &Page, rows: &[impact::Row]| {
-        for row in rows {
-            if docs.binary_search(&row.doc).is_ok() {
-                found.push((row.doc, row.tf));
+    let read = async |pages: &[Page]| {
+        let mut found = Vec::new();
+        read_pages(reader, base, pages, |_, rows| {
+            for row in rows {
+                if docs.binary_search(&row.doc).is_ok() {
+                    found.push((row.doc, row.tf));
+                }
             }
-        }
-        if found.len() > docs.len() {
-            return Err(invalid());
-        }
-        Ok(())
+            if found.len() > docs.len() {
+                return Err(invalid());
+            }
+            Ok(())
+        })
+        .await?;
+        Ok::<_, Error>(found)
     };
-    read_pages(reader, base, &layout.pages[..layout.ordered], &mut filter).await?;
+    let spans = prefix_spans(prefix, docs, lengths);
+    let matches =
+        futures::future::try_join_all(spans.into_iter().map(|r| read(&prefix[r]))).await?;
+    let mut found: Vec<_> = matches.into_iter().flatten().collect();
     let mut lo = 0;
     for page in &layout.pages[layout.ordered..] {
         if docs
             .get(docs.partition_point(|&d| d < lo))
             .is_some_and(|&d| d <= page.last)
         {
-            read_pages(reader, base, std::slice::from_ref(page), &mut filter).await?;
+            found.extend(read(std::slice::from_ref(page)).await?);
+            if found.len() > docs.len() {
+                return Err(invalid());
+            }
         }
         lo = page.last + 1;
     }
@@ -530,6 +599,34 @@ pub(crate) async fn probe(
 mod tests {
     use super::*;
     use crate::structures::{BlockPostingList, PostingList};
+
+    #[test]
+    fn masks_and_id_fences_preserve_boundary_candidates() -> Result<()> {
+        let count = (22 * BLOCK) as u32;
+        let mut list = PostingList::with_capacity(count as usize);
+        for doc in 0..count {
+            list.push(doc, 1);
+        }
+        let blocks = BlockPostingList::from_posting_list(&list)?;
+        let data = impact::encode(&blocks, count, |_| 10, |_, _| 1.)?;
+        let mut pages = Layout::open(&data, count, count, data.len() as u64)?.pages;
+        for lengths in [impact::length_bit(10), u64::MAX] {
+            for doc in [0, BLOCK as u32 - 1, BLOCK as u32, count - 1] {
+                let spans = prefix_spans(&pages, &[doc], lengths);
+                assert!(spans.iter().any(|r| r.contains(&(doc as usize / BLOCK))));
+                assert!(spans.iter().map(Range::len).sum::<usize>() <= 2);
+            }
+        }
+        assert!(prefix_spans(&pages, &[0], impact::length_bit(9)).is_empty());
+        // Nine disjoint runs exceed the sparse batch allowance. Keep
+        // the largest hole between selected spans, covering every hit.
+        for (i, page) in pages.iter_mut().enumerate() {
+            page.best_tf = i as u32 + 1;
+            page.lengths = if i % 2 == 0 && i != 6 && i != 8 { 1 } else { 2 };
+        }
+        assert_eq!(prefix_spans(&pages, &[0], 1), [0..5, 10..21]);
+        Ok(())
+    }
 
     #[test]
     fn coalesced_ranges_are_bounded_and_incomplete_joins_cannot_set_a_floor() -> Result<()> {

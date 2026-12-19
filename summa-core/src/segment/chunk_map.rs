@@ -556,6 +556,19 @@ impl DocLengths {
             .map_or(0, |b| u32::from(u16::from_le_bytes(b)))
     }
 
+    /// Only exact lengths can rule out a posting page. For a singleton
+    /// candidate the caller may request a single missing U16 directly.
+    pub(crate) async fn probe_length(&self, doc: DocId, _fetch: bool) -> io::Result<Option<u16>> {
+        if doc >= self.num_docs || self.quantized {
+            return Ok(None);
+        }
+        #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
+        if let Some(remote) = &self.remote {
+            return Ok(remote.probe_length(doc, _fetch).await?.map(|v| v as u16));
+        }
+        Ok(Some(self.length(doc) as u16))
+    }
+
     pub(crate) fn gather_lengths(&self, ids: &[u32], out: &mut [u32]) {
         #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
         if let Some(remote) = &self.remote {

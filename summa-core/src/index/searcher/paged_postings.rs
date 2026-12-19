@@ -411,11 +411,19 @@ mod tests {
         io,
         ops::Range,
         path::{Path, PathBuf},
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering::Relaxed},
+        },
     };
 
-    // Any scattered read after the 40-byte CHNK header fails the query.
-    struct Remote(RamDirectory);
+    #[derive(Default)]
+    struct Reads {
+        postings: AtomicU64,
+        lengths: AtomicU64,
+    }
+
+    struct Remote(RamDirectory, Arc<Reads>);
     #[async_trait::async_trait]
     impl Directory for Remote {
         async fn exists(&self, p: &Path) -> io::Result<bool> {
@@ -438,14 +446,18 @@ mod tests {
         }
         async fn open_lazy(&self, p: &Path) -> io::Result<FileHandle> {
             let src = self.0.open_read(p).await?;
+            let reads = self.1.clone();
+            let postings = p.extension().is_some_and(|x| x == "post");
             let norms = p.extension().is_some_and(|x| x == "chunks");
             Ok(FileHandle::lazy(
                 src.len(),
                 Arc::new(move |range| {
-                    assert!(
-                        !norms || range.end <= 40,
-                        "unexpected length column read {range:?}"
-                    );
+                    if norms && range.end > 40 {
+                        reads.lengths.fetch_add(range.end - range.start, Relaxed);
+                    }
+                    if postings {
+                        reads.postings.fetch_add(range.end - range.start, Relaxed);
+                    }
                     let result = src.read_bytes_range_sync(range);
                     Box::pin(async move { result })
                 }),
@@ -467,7 +479,7 @@ mod tests {
         let mut builder = SegmentBuilder::new(schema.clone(), SegmentBuilderConfig::default())?;
         for i in 0..if impact { 52500 } else { 1500 } {
             let mut doc = Document::new();
-            let text = format!(
+            let mut text = format!(
                 "{}{}{}",
                 if i % 13 == 1 {
                     "machine machine "
@@ -479,6 +491,12 @@ mod tests {
                 if i % 5 > 0 { "learning " } else { "" },
                 "extra ".repeat(if i == 11 { 300 } else { i % 9 + 1 })
             );
+            match i {
+                0 => text.push_str("absent"),
+                11 => text.push_str("overflow"),
+                1234 => text.push_str("needle"),
+                _ => {}
+            }
             doc.add_text(field, &text);
             builder.add_document(doc)?;
         }
@@ -502,7 +520,14 @@ mod tests {
         let path = |suffix: &str| PathBuf::from(format!("seg_{}.{suffix}", ids[0]));
         remote.write_sync(&path("terms"), &terms)?;
         remote.write_sync(&path("post"), &post)?;
-        let db = Searcher::open(Arc::new(Remote(remote.clone())), schema.clone(), &ids, 8).await?;
+        let reads = Arc::new(Reads::default());
+        let db = Searcher::open(
+            Arc::new(Remote(remote.clone(), reads.clone())),
+            schema.clone(),
+            &ids,
+            8,
+        )
+        .await?;
         for (q, n, offset) in [
             ("machine", 20, 0),
             ("learning", 10, 5),
@@ -529,7 +554,27 @@ mod tests {
             .await?
             .unwrap();
         assert_eq!(info.is_impact(), impact);
+        assert_eq!(reads.lengths.load(Relaxed), 0);
         if impact {
+            let (_, extent) = info.external_info().unwrap();
+            for (q, n) in [
+                ("machine AND needle", 1),
+                ("overflow AND machine", 1),
+                ("machine AND absent", 0),
+            ] {
+                reads.postings.store(0, Relaxed);
+                let actual = db.query(q, 20).await?;
+                let expected = local.query(q, 20).await?;
+                assert_eq!(actual.hits.len(), n);
+                assert_eq!(
+                    serde_json::to_value(actual).unwrap(),
+                    serde_json::to_value(expected).unwrap(),
+                    "{q}"
+                );
+                let bytes = reads.postings.load(Relaxed);
+                assert!(bytes < extent, "{q}: {bytes} of {extent}");
+                assert_eq!(reads.lengths.swap(0, Relaxed), 2, "{q}");
+            }
             let reader = &db.segment_readers()[0];
             let parser = db.query_parser();
             for q in [
@@ -546,7 +591,7 @@ mod tests {
                 );
             }
             let found = reader
-                .probe_text_blocks(&info, &[0, 1, 2, 3], None)
+                .probe_text_blocks(field, &info, &[0, 1, 2, 3], None)
                 .await?
                 .unwrap();
             assert_eq!(found, vec![(1, 2), (2, 1)]);
@@ -572,7 +617,7 @@ mod tests {
             post[range.start as usize + RANK_SIZE] = 9;
         }
         remote.write_sync(&path("post"), &post)?;
-        let bad = Searcher::open(Arc::new(Remote(remote)), schema, &ids, 8).await?;
+        let bad = Searcher::open(Arc::new(Remote(remote, reads)), schema, &ids, 8).await?;
         assert!(bad.query("machine", 20).await.is_err());
         assert!(bad.query("machine learning", 20).await.is_err());
         Ok(())
