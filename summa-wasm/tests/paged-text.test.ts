@@ -225,3 +225,26 @@ test("immutable first pages preserve exact scores and reject stale or damaged ro
 	row[232] ^= 1;
 	expect(() => index.read_first_page("common", 1, generation, row)).toThrow();
 });
+
+test("RemoteIndex warms startup slices without a Window", async () => {
+	await init();
+	const storage = new InMemoryFS();
+	const local = await LocalIndex.withStorage(
+		storage,
+		"index docs { field body: text<simple> [indexed<positions>, stored] }",
+	);
+	await local.addDocument({ body: "shared startup cache" });
+	await local.commit();
+	const { reads } = serve(storage);
+	const cold = new RemoteIndex(url);
+	await cold.load();
+	expect(reads.length).toBeGreaterThan(1);
+	const slices = cold.export_cache()!;
+	await storage.write("index.slicecache", slices.slice().buffer);
+	reads.length = 0;
+	const warm = new RemoteIndex(url);
+	await warm.load();
+	expect(warm.num_docs()).toBe(1);
+	expect(reads).toEqual([["index.slicecache", slices.byteLength]]);
+	expect(await warm.search("startup", 10)).toEqual(await cold.search("startup", 10));
+});

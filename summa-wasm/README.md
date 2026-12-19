@@ -46,6 +46,13 @@ IndexedDB, OPFS, and encryption are storage-adapter choices.
 
 ## Remote indexes
 
+Both `load()` and the fallback in `load_with_idb_cache()` request
+`index.slicecache` through the current global object's Fetch API, including
+inside a dedicated worker. Publish the bytes from `export_cache()` alongside
+the same immutable index. Use `RemoteIndex.with_cache_size(url, bytes)` to
+fit the exported slices when they exceed the 10 MiB default. A missing
+cache falls back to ordinary index reads.
+
 ```js
 import init, { RemoteIndex, IpfsIndex } from "summa-wasm";
 

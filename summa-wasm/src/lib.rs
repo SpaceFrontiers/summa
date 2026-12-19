@@ -76,8 +76,14 @@ pub(crate) async fn fetch_bytes(url: &str) -> Result<Vec<u8>, JsValue> {
 
     let request = Request::new_with_str_and_init(url, &opts)?;
 
-    let window = web_sys::window().ok_or_else(|| JsValue::from_str("No window"))?;
-    let resp_value = JsFuture::from(window.fetch_with_request(&request)).await?;
+    // Workers have fetch but no Window. Resolve it on the current global
+    // so that the host's fetch adapter also serves the startup cache.
+    let global = js_sys::global();
+    let fetch = js_sys::Reflect::get(&global, &"fetch".into())?.dyn_into::<js_sys::Function>()?;
+    let response = fetch
+        .call1(&global, &request)?
+        .dyn_into::<js_sys::Promise>()?;
+    let resp_value = JsFuture::from(response).await?;
     let resp: Response = resp_value.dyn_into()?;
 
     if !resp.ok() {
