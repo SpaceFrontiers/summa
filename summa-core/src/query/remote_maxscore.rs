@@ -110,7 +110,7 @@ pub(super) async fn plan(
             if threshold.is_finite()
                 && threshold > 0.0
                 && let Some(rows) = reader
-                    .probe_text_blocks(&long, &docs, Some(&competitive))
+                    .probe_text_blocks(field, &long, &docs, Some(&competitive))
                     .await?
             {
                 log::debug!(
