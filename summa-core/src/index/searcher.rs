@@ -4,8 +4,8 @@
 //! It can be used standalone (for wasm/read-only) or via `IndexReader` (for native).
 
 mod first_pages;
-mod posting_lengths;
 mod hydration;
+mod posting_lengths;
 pub use hydration::{DOCUMENT_READ_BATCH_SIZE, DocumentReadBatch};
 
 use crate::segment::TermCachePolicy;
