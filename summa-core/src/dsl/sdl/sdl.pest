@@ -122,7 +122,7 @@ binary_dense_vector_config = { "<" ~ dimension_spec ~ ">" }
 //   field content: text<stem(by: languages, default: simple)> [indexed<token_position>]
 tokenizer_spec = { "<" ~ identifier ~ tokenizer_params? ~ ">" }
 tokenizer_params = { "(" ~ tokenizer_param ~ ("," ~ tokenizer_param)* ~ ")" }
-tokenizer_param = { identifier ~ ":" ~ identifier }
+tokenizer_param = { identifier ~ ":" ~ (identifier | ASCII_DIGIT+) }
 
 // Attributes like [indexed, stored]
 // indexed can have optional index config: indexed<positions> or indexed<ivf_tq, nprobe: 64>

@@ -25,7 +25,7 @@ field languages: text<raw_ci> [fast]
 field content: text<lex(by: languages, default: en, stop_words: true)> [indexed<token_position>]
 ```
 
-`lex(by: <field>, default: <language|none>, stop_words: <bool>, segmenter: <icu|unicode|simple>, stem: <light|snowball|none>, variants: <bool>, fold: <bool>, max_token_length: <n>, han: <as_written|simplified>, cjk: <icu|dictionary>)`
+`lex(by: <field>, default: <language|none>, stop_words: <bool>, segmenter: <icu|unicode|simple|joined>, stem: <light|snowball|none>, variants: <bool>, fold: <bool>, max_token_length: <n>, han: <as_written|simplified>, cjk: <icu|dictionary>)`
 is a parameterized tokenizer spec. Its canonical string form is stored in the
 existing `FieldEntry.tokenizer`, so `metadata.json` has no new field and old
 indexes load unchanged; `stop_words` is omitted from the canonical form when
@@ -82,9 +82,13 @@ stop words is still rejected as token-less.
 
 ### Word segmentation (`segmenter`)
 
-`simple` (default) splits on whitespace and strips every non-alphanumeric
-character, so `float-zero` becomes `floatzero` and CJK text is one token per
-whitespace run. `unicode` uses UAX #29 word boundaries (`float`, `zero`;
+The default is `icu`. The `simple` segmenter splits on whitespace and
+punctuation. Choose `joined` for the alphanumeric cleaning used by
+`en_stem`. It splits on whitespace, lowercases and discards punctuation
+within each run, so `float-zero` becomes `floatzero` and `10.1234/ab-c`
+becomes a single `101234abc` term. Stop words are filtered before stemming.
+Use the same setting on the writer and every reader. Changing a segmenter
+requires rebuilding the index. `unicode` uses UAX #29 word boundaries (`float`, `zero`;
 `p53`, `co2` and `10.1007` stay whole, punctuation inside a word is
 stripped), turns each contiguous run of Han, Hiragana or Katakana into
 character bigrams (`東京都` → `東京@0 京都@1`, a lone ideograph stays a

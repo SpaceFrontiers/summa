@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! text<lex(by: <field>, default: <language|none>, stop_words: <bool>,
-//!          segmenter: <icu|unicode|simple>, stem: <light|snowball|none>,
+//!          segmenter: <icu|unicode|simple|joined>, stem: <light|snowball|none>,
 //!          variants: <bool>, fold: <bool>, max_token_length: <n>,
 //!          han: <as_written|simplified>, cjk: <icu|dictionary>)>
 //! ```
@@ -22,8 +22,9 @@
 //!    emits the bigrams of every dictionary word as same-position variants,
 //!    so a differently segmented query still matches; runs the dictionary
 //!    does not know fall back to character bigrams. `unicode` is UAX #29 with
-//!    bigrams over every CJK run; `simple` splits on whitespace. Every token
-//!    is NFKC-normalised and lowercased; Arabic tokens get the Lucene
+//!    bigrams over every CJK run; `simple` also splits punctuation inside
+//!    whitespace runs. These modes use NFKC normalization. `joined` uses
+//!    legacy alphanumeric cleaning on each whitespace run. All lowercase; Arabic tokens get the Lucene
 //!    orthographic normalisation, Cyrillic `ё` becomes `е`; `han:
 //!    simplified` folds traditional Chinese characters. Tokens longer than
 //!    `max_token_length` characters are dropped (position kept). `cjk:
@@ -296,9 +297,11 @@ pub enum Segmenter {
     /// `co2` and `10.1007` stay whole) and character bigrams over runs of
     /// Han, Hiragana and Katakana.
     Unicode,
-    /// Split on whitespace, strip every non-alphanumeric character
-    /// (`float-zero` → `floatzero`, no CJK segmentation).
+    /// Split whitespace runs at punctuation (`float-zero` → `float`, `zero`).
     Simple,
+    /// Keep one alphanumeric token per whitespace run, as in `en_stem`.
+    /// Useful for identifiers with punctuation, e.g. DOIs and ISBNs.
+    Joined,
 }
 
 /// Morphological normalisation.
@@ -430,10 +433,11 @@ impl LexOptions {
                 "variants" => options.variants = parse_bool(key, value)?,
                 "fold" => options.fold = parse_bool(key, value)?,
                 "segmenter" => {
-                    choice(key, value, &["icu", "unicode", "simple"])?;
+                    choice(key, value, &["icu", "unicode", "simple", "joined"])?;
                     options.segmenter = match value {
                         "icu" => Segmenter::Icu,
                         "unicode" => Segmenter::Unicode,
+                        "joined" => Segmenter::Joined,
                         _ => Segmenter::Simple,
                     };
                 }
@@ -504,6 +508,7 @@ impl LexOptions {
                     Segmenter::Icu => "icu",
                     Segmenter::Unicode => "unicode",
                     Segmenter::Simple => "simple",
+                    Segmenter::Joined => "joined",
                 }
             ));
         }
@@ -678,6 +683,14 @@ impl LexTokenizer {
             run_end: 0,
         };
         match self.options.segmenter {
+            Segmenter::Joined => {
+                for (offset, raw) in split_whitespace_with_offsets(text) {
+                    let word = super::clean_word(raw);
+                    if !word.is_empty() {
+                        emitter.emit_word(word, offset, offset + raw.len());
+                    }
+                }
+            }
             Segmenter::Simple => {
                 for (offset, word) in split_whitespace_with_offsets(text) {
                     emitter.word(offset, word);
@@ -1403,6 +1416,30 @@ mod tests {
             .map(|t| t.text)
             .collect();
         assert_eq!(tokens, vec!["float", "zero", "p53"]);
+    }
+
+    #[test]
+    fn joined_keeps_identifiers_and_stop_word_gaps() {
+        let tokenizer = lex(
+            "default: en, stop_words: true, segmenter: joined, stem: snowball, variants: false, fold: false, max_token_length: 0",
+        );
+        let input = "History OF the States and T cells 10.1234/AB-C 978-1-23";
+        let expected = [
+            (0, "histori"),
+            (3, "state"),
+            (5, "t"),
+            (6, "cell"),
+            (7, "101234abc"),
+            (8, "978123"),
+        ];
+        for purpose in [Purpose::Index, Purpose::Match, Purpose::Exact] {
+            let tokens = tokenizer.tokenize_with(input, None, purpose);
+            let observed: Vec<_> = tokens
+                .iter()
+                .map(|t| (t.position, t.text.as_str()))
+                .collect();
+            assert_eq!(observed, expected);
+        }
     }
 
     #[test]

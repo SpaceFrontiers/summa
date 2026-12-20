@@ -2041,7 +2041,7 @@ mod tests {
             index documents {
                 field languages: text<raw_ci> [fast]
                 field content: text<lex(by: languages, segmenter: simple, stem: snowball, variants: false)> [indexed<token_position>]
-                field title: text<lex(by:languages,default:english)> [indexed]
+                field title: text<lex(by:languages,default:english,max_token_length:0)> [indexed]
                 field embedding: dense_vector<768> [indexed]
                 field hash: binary_dense_vector<64> [indexed]
             }
@@ -2063,7 +2063,7 @@ mod tests {
         // Canonical rendering normalises spacing and language names.
         assert_eq!(
             index.fields[2].tokenizer,
-            Some("lex(by: languages, default: en)".to_string())
+            Some("lex(by: languages, default: en, max_token_length: 0)".to_string())
         );
         // Vector `<N>` configs are unaffected by the extended tokenizer grammar.
         assert_eq!(

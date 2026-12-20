@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const BLOCK: usize = 4096;
 const PREFIX: usize = 512 * BLOCK;
+pub(crate) const MIN_DF: u32 = 1 << 15;
 pub(crate) const MAX_DF: u32 = 1 << 27;
 const HEADER: usize = 24;
 const ENTRY: usize = 24;

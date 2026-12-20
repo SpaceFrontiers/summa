@@ -41,6 +41,7 @@ async fn open_layout(reader: &SegmentReader, info: &TermInfo) -> Result<(u64, La
 
 struct Term {
     base: u64,
+    maximum: f32,
     layout: Layout,
     weight: Weight,
     // End of the decoded prefix. Subsequent pages are in document order.
@@ -62,14 +63,66 @@ impl Term {
         }
         Ok(Self {
             base,
+            maximum: weight.upper(&layout.pages[0]),
             layout,
             weight,
             next: 0,
             rows: Vec::new(),
         })
     }
+    // Small ordinary lists have exact lengths in their scoring tails.
+    // Inline and very rare lists can fetch the missing U16 values directly.
+    async fn short(
+        reader: &SegmentReader,
+        field: crate::Field,
+        info: &TermInfo,
+        weight: Weight,
+    ) -> Result<Option<Self>> {
+        let Some(norms) = reader.doc_lengths(field) else {
+            return Ok(None);
+        };
+        let list = reader.read_text_postings(field, info).await?;
+        let count = info.doc_freq();
+        if list.doc_count() != count || count > reader.num_docs() {
+            return Err(invalid());
+        }
+        let mut it = list.iterator();
+        let mut rows = Vec::with_capacity(count as usize);
+        let mut maximum = 0.0f32;
+        for _ in 0..count {
+            let id = it.doc();
+            if id >= reader.num_docs() || rows.last().is_some_and(|&(prev, _)| id <= prev) {
+                return Err(invalid());
+            }
+            let Some(len) = norms.probe_length(id, count < 32).await? else {
+                return Ok(None);
+            };
+            let score = weight.score(it.term_freq(), len);
+            if !score.is_finite() || score < 0. {
+                return Err(invalid());
+            }
+            maximum = maximum.max(score);
+            rows.push((id, score));
+            it.advance();
+        }
+        reader.check_posting_integrity()?;
+        if it.doc() != crate::structures::TERMINATED {
+            return Err(invalid());
+        }
+        Ok(Some(Self {
+            base: 0,
+            maximum,
+            weight,
+            next: 0,
+            rows,
+            layout: Layout {
+                pages: Vec::new(),
+                ordered: 0,
+            },
+        }))
+    }
     fn max(&self) -> f32 {
-        self.weight.upper(&self.layout.pages[0])
+        self.maximum
     }
     fn next_range(&self, floor: f32, upper: impl Fn(f32) -> f32) -> Range<usize> {
         let mut end = self.next;
@@ -150,11 +203,12 @@ fn charge(left: &mut usize, blocks: usize) -> Result<()> {
 // Poll independent paged lookups together so range transports can batch
 // both the fences and the data blocks. Flat dictionaries may belong to
 // ordinary indexes, where the first term can rule out the impact path.
-pub(super) async fn term_infos(
+async fn lookup<'a>(
     reader: &SegmentReader,
-    field: crate::dsl::Field,
-    keys: &[Vec<u8>],
-) -> Result<Option<Vec<TermInfo>>> {
+    field: crate::Field,
+    keys: &'a [Vec<u8>],
+    union: bool,
+) -> Result<Vec<(&'a [u8], TermInfo)>> {
     use futures::{StreamExt, stream};
     let width = if reader.has_paged_terms() {
         MAX_TERMS
@@ -162,16 +216,28 @@ pub(super) async fn term_infos(
         1
     };
     let mut reads = stream::iter(keys)
-        .map(|key| reader.text_term_info(field, key))
+        .map(|key| async move { (key.as_slice(), reader.text_term_info(field, key).await) })
         .buffered(width);
     let mut infos = Vec::with_capacity(keys.len());
-    while let Some(item) = reads.next().await {
-        let Some(info) = item?.filter(TermInfo::is_impact) else {
-            return Ok(None);
-        };
-        infos.push(info);
+    while let Some((key, result)) = reads.next().await {
+        match result? {
+            Some(info) if info.is_impact() || (union && info.doc_freq() < impact::MIN_DF) => {
+                infos.push((key, info))
+            }
+            None if union => continue,
+            _ => return Ok(Vec::new()),
+        }
     }
-    Ok(Some(infos))
+    Ok(infos)
+}
+
+pub(super) async fn term_infos(
+    reader: &SegmentReader,
+    field: crate::Field,
+    keys: &[Vec<u8>],
+) -> Result<Option<Vec<TermInfo>>> {
+    let infos = lookup(reader, field, keys, false).await?;
+    Ok((!infos.is_empty()).then(|| infos.into_iter().map(|(_, info)| info).collect()))
 }
 
 pub(crate) async fn rank(
@@ -209,30 +275,33 @@ pub(crate) async fn rank(
         keys.push(term.term);
     }
     let field = field.unwrap();
-    let Some(infos) = term_infos(reader, field, &keys).await? else {
+    let infos = lookup(reader, field, &keys, !all).await?;
+    if !infos.iter().any(|(_, info)| info.is_impact()) {
         return Ok(None);
-    };
+    }
     let params = Bm25Params::for_field(reader.schema(), field);
     let avg = reader.avg_field_len(field);
-    let mut terms =
-        futures::future::try_join_all(infos.iter().zip(&keys).map(|(info, key)| async move {
-            let (tail, term) = futures::try_join!(
-                reader.checked_rank_tail(field, key, info),
-                Term::open(
-                    reader,
-                    info,
-                    Weight {
-                        params,
-                        avg,
-                        idf: bm25_idf(info.doc_freq() as f32, reader.text_corpus_size(field)),
-                    },
-                )
-            )?;
-            tail.ok_or_else(invalid)?;
-            Ok::<_, Error>(term)
-        }))
-        .await?;
-    let mut left = MAX_ROWS;
+    let terms = futures::future::try_join_all(infos.iter().map(|(key, info)| async move {
+        let weight = Weight {
+            params,
+            avg,
+            idf: bm25_idf(info.doc_freq() as f32, reader.text_corpus_size(field)),
+        };
+        if !info.is_impact() {
+            return Term::short(reader, field, info, weight).await;
+        }
+        let (tail, term) = futures::try_join!(
+            reader.checked_rank_tail(field, key, info),
+            Term::open(reader, info, weight)
+        )?;
+        tail.ok_or_else(invalid)?;
+        Ok::<_, Error>(Some(term))
+    }))
+    .await?;
+    let Some(mut terms) = terms.into_iter().collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    let mut left = MAX_ROWS - terms.iter().map(|term| term.rows.len()).sum::<usize>();
     let mut heap = ScoreCollector::new(k);
     loop {
         let floor = heap.threshold();
@@ -680,6 +749,7 @@ mod tests {
         let make = |rows| -> Result<Term> {
             Ok(Term {
                 base: 0,
+                maximum: 1.,
                 layout: layout()?,
                 weight: Weight {
                     params: Bm25Params::default(),

@@ -345,7 +345,7 @@ at index and query time (`summa-core/src/tokenizer/lex.rs`):
 
 ```
 text<lex(by: <field>, default: <language|none>, stop_words: <bool>,
-         segmenter: <icu|unicode|simple>, stem: <light|snowball|none>,
+         segmenter: <icu|unicode|simple|joined>, stem: <light|snowball|none>,
          variants: <bool>, fold: <bool>, max_token_length: <n>,
          han: <as_written|simplified>, cjk: <icu|dictionary>)>
 ```
@@ -372,6 +372,8 @@ spec, the tokenizer and the renderer).
   `opencc-fmmseg` pins an old rayon, `zhconv` is GPL). Tokens longer than `max_token_length`
   characters (default 64: hashes, sequences, URLs) are dropped and keep
   their position. `unicode` (UAX #29 + bigrams) and `simple` remain.
+  The opt-in `joined` mode keeps one alphanumeric token per whitespace run,
+  preserving identifiers such as DOIs and hyphenated ISBNs.
 - **Morphology.** `stem: light` is the inflection-only family ported from
   Lucene's light and minimal stemmers (`tokenizer/light_stem.rs`, Savoy /
   Dolamic rules; English is Harman's S-stemmer): English, French, German,
