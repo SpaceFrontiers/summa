@@ -216,10 +216,14 @@ field content: text<lex(by: languages, default: en, stop_words: true)> [indexed<
   before stemming. Surviving tokens keep their positions, so phrase queries
   keep the original word distances (`"quantum of the art"` is
   `quantum@0 art@3` on both sides and does not match `quantum art`).
-- `segmenter` (default `simple`): `unicode` splits at UAX #29 word
-  boundaries (`float-zero` → `float`, `zero`), bigrams runs of Han, Hiragana
-  and Katakana, and folds diacritics of Latin, Cyrillic and Greek tokens
-  after stemming.
+- `segmenter` defaults to `icu`. Both `simple` and `unicode` split
+  `float-zero` into two words. Use `joined` to strip punctuation inside
+  each whitespace run and keep `floatzero` as one term. This preserves
+  identifier boundaries when switching from `en_stem` to a stop list.
+  Rebuild the index and upgrade readers together.
+- The query parser skips an optional unqualified term if all default
+  analyzers filter it out. An empty search, a filtered required term
+  or a phrase with no remaining tokens still produces a query error.
 - `reorder` on indexed text lets the reorder pass permute the field's virtual
   units with Recursive Graph Bisection over its own postings (smaller postings,
   tighter block bounds). Plain and chunked text are supported. Only that field's

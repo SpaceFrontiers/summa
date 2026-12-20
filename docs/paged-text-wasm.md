@@ -150,6 +150,14 @@ intervals first and uses confirmed matches to tighten the threshold.
 Subsequent reads combine nearby pages in document order, bridging at
 most 12 KiB per gap. Only selected pages contribute scores.
 
+An OR may mix impact terms with ordinary lists below 32,768 documents.
+The reader scores each short list once, accounts for it in the same row
+budget and includes its exact maximum in the pruning bound. Missing
+optional terms contribute zero. Short lists use the same scoring tails
+as the general reader, with exact length probes below 32 documents.
+A query reduced to one term by stop-word filtering can use the stored
+top 20 directly. Explicit requirements retain their query semantics.
+
 For selective AND with at most 512 candidates from the rarest list,
 a known document has the same length across all terms of that field.
 IMP2 can skip ranked pages whose masks have no candidate length in

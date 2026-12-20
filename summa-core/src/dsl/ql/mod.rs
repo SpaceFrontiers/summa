@@ -622,15 +622,33 @@ impl QueryLanguageParser {
                 Ok(Box::new(bool_query))
             }
             ParsedQuery::Or(queries) => {
+                // Only a bare optional term may disappear during analysis.
+                // Keep explicit fields, phrases, AND and modifiers strict.
+                let mut filtered = false;
+                let mut positive = false;
                 let mut bool_query = BooleanQuery::new();
                 for q in queries {
                     bool_query = match q {
+                        ParsedQuery::Term { field: None, term }
+                            if !self.default_fields.is_empty() =>
+                        {
+                            let Some(child) = self.default_term(term) else {
+                                filtered = true;
+                                continue;
+                            };
+                            bool_query.should(child)
+                        }
                         ParsedQuery::Required(inner) => bool_query.must(self.build_query(inner)?),
                         ParsedQuery::Prohibited(inner) => {
                             bool_query.must_not(self.build_query(inner)?)
                         }
                         _ => bool_query.should(self.build_query(q)?),
                     };
+                    positive |= !matches!(q, ParsedQuery::Not(_) | ParsedQuery::Prohibited(_));
+                }
+                // Never turn a filtered query into a pure exclusion.
+                if filtered && !positive {
+                    return Err("No tokens in query".into());
                 }
                 Ok(Box::new(bool_query))
             }
@@ -683,34 +701,35 @@ impl QueryLanguageParser {
                 Ok(Box::new(bool_query))
             }
         } else if !self.default_fields.is_empty() {
-            // Each default field must use the same tokenizer as its indexed text.
-            // Preserve the unqualified term's OR semantics across fields and tokens.
-            let mut bool_query = BooleanQuery::new();
-            for &field_id in &self.default_fields {
-                let tokens = self.get_tokenizer(field_id).tokenize(term);
-
-                // Preserve term decomposition for the owning planner, including
-                // when nested in a larger Boolean query.
-                if tokens.len() == 1 && self.default_fields.len() == 1 {
-                    return Ok(Box::new(TermQuery::text(
-                        field_id,
-                        &tokens[0].text.to_lowercase(),
-                    )));
-                }
-
-                for token in tokens {
-                    bool_query =
-                        bool_query.should(TermQuery::text(field_id, &token.text.to_lowercase()));
-                }
-            }
-            // An empty token stream in one field must not discard other fields.
-            if bool_query.should.is_empty() {
-                return Err("No tokens in term".to_string());
-            }
-            Ok(Box::new(bool_query))
+            self.default_term(term)
+                .ok_or_else(|| "No tokens in term".into())
         } else {
             Err("No field specified and no default fields configured".to_string())
         }
+    }
+
+    fn default_term(&self, term: &str) -> Option<Box<dyn Query>> {
+        // Each default field must use the same tokenizer as its indexed text.
+        // Preserve the unqualified term's OR semantics across fields and tokens.
+        let mut bool_query = BooleanQuery::new();
+        for &field_id in &self.default_fields {
+            let tokens = self.get_tokenizer(field_id).tokenize(term);
+
+            // Preserve term decomposition for the owning planner, including
+            // when nested in a larger Boolean query.
+            if tokens.len() == 1 && self.default_fields.len() == 1 {
+                return Some(Box::new(TermQuery::text(
+                    field_id,
+                    &tokens[0].text.to_lowercase(),
+                )));
+            }
+
+            for token in tokens {
+                bool_query =
+                    bool_query.should(TermQuery::text(field_id, &token.text.to_lowercase()));
+            }
+        }
+        (!bool_query.should.is_empty()).then(|| Box::new(bool_query) as Box<dyn Query>)
     }
 
     fn build_prefix_query(
@@ -930,6 +949,35 @@ mod tests {
             QueryLanguageParser::new(schema, fields, Arc::new(TokenizerRegistry::default()));
         assert_eq!(parser.parse("the").err().unwrap(), "No tokens in term");
         assert_eq!(parser.parse("the,").err().unwrap(), "No tokens in query");
+    }
+
+    #[test]
+    fn filtered_optional_terms_preserve_the_remaining_query() {
+        let schema = Arc::new(crate::parse_schema(
+            "index test { field text: text<lex(default: en, stop_words: true, variants: false)> }"
+        ).unwrap());
+        let field = schema.get_field("text").unwrap();
+        let parser =
+            QueryLanguageParser::new(schema, vec![field], Arc::new(TokenizerRegistry::default()));
+        for input in [
+            "history of carribean states",
+            "the history OR carribean states",
+        ] {
+            let query = parser.parse(input).unwrap();
+            assert_eq!(query.should_children().unwrap().len(), 3);
+        }
+        let query = parser.parse("the history of").unwrap();
+        assert_eq!(query.should_children().unwrap().len(), 1);
+        for input in [
+            "of the",
+            "of -history",
+            "of NOT history",
+            "history +of",
+            "history AND of",
+            "history text:of",
+        ] {
+            assert!(parser.parse(input).is_err(), "{input}");
+        }
     }
 
     #[test]

@@ -124,7 +124,7 @@ impl<D: Directory + 'static> Searcher<D> {
                 }
                 let bytes = reader.read_postings(*posting_offset, *posting_len).await?;
                 let word = key.strip_prefix(&field.0.to_le_bytes());
-                if ranked && word.is_some() && (32768..=codec::MAX_DF).contains(df) {
+                if ranked && word.is_some() && (codec::MIN_DF..=codec::MAX_DF).contains(df) {
                     let list = BlockPostingList::deserialize_zero_copy(bytes.clone())?;
                     if list.doc_count() != *df || *df > reader.num_docs() {
                         return Err(invalid());
@@ -349,7 +349,7 @@ impl SegmentReader {
 impl<D: Directory + 'static> Searcher<D> {
     pub(super) async fn ranked_prefix(
         &self,
-        query: &str,
+        query: &dyn crate::query::Query,
         limit: usize,
         offset: usize,
     ) -> Result<Option<crate::query::SearchResponse>> {
@@ -364,7 +364,7 @@ impl<D: Directory + 'static> Searcher<D> {
         {
             return Ok(None);
         }
-        let Some((field, key)) = self.page_key(query) else {
+        let Some((field, key)) = self.parsed_page_key(query) else {
             return Ok(None);
         };
         let Some(info) = reader.text_term_info(field, key.as_bytes()).await? else {
@@ -478,7 +478,12 @@ mod tests {
     }
     async fn check_sealed(impact: bool) -> Result<()> {
         let mut schema = SchemaBuilder::default();
-        let field = schema.add_text_field_with_tokenizer("body", true, false, "simple");
+        let field = schema.add_text_field_with_tokenizer(
+            "body",
+            true,
+            false,
+            "lex(default: en, stop_words: true, segmenter: joined, stem: none, variants: false)",
+        );
         schema.set_positions(field, PositionMode::Full);
         let schema = Arc::new(schema.build());
         let dir = Arc::new(RamDirectory::new());
@@ -497,6 +502,9 @@ mod tests {
                 if i % 5 > 0 { "learning " } else { "" },
                 "extra ".repeat(if i == 11 { 300 } else { i % 9 + 1 })
             );
+            if i % 197 == 5 {
+                text.push_str("uncommon ");
+            }
             match i {
                 0 => text.push_str("absent"),
                 11 => text.push_str("overflow"),
@@ -537,6 +545,7 @@ mod tests {
         for (q, n, offset) in [
             ("machine", 20, 0),
             ("learning", 10, 5),
+            ("the machine of", 20, 0),
             ("machine", 25, 0),
             ("machine learning", 20, 0),
             ("machine AND learning", 20, 0),
@@ -593,6 +602,27 @@ mod tests {
                     crate::query::impact::rank(reader, query.as_ref(), 20)
                         .await?
                         .is_some(),
+                    "{q}"
+                );
+            }
+            for q in [
+                "machine of uncommon learning extra",
+                "machine OR needle",
+                "learning unindexedword extra",
+            ] {
+                let query = parser.parse(q).unwrap();
+                let ranked = db
+                    .norms
+                    .as_ref()
+                    .unwrap()
+                    .score(|| crate::query::impact::rank(reader, query.as_ref(), 20))
+                    .await?;
+                assert!(ranked.is_some(), "{q}");
+                let actual = db.query(q, 20).await?;
+                let expected = local.query(q, 20).await?;
+                assert_eq!(
+                    serde_json::to_value(actual).unwrap(),
+                    serde_json::to_value(expected).unwrap(),
                     "{q}"
                 );
             }

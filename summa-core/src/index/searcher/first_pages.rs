@@ -27,6 +27,17 @@ impl<D: Directory> Searcher<D> {
             return None;
         }
         let parsed = self.query_parser().parse(query).ok()?;
+        self.parsed_page_key(parsed.as_ref())
+    }
+
+    pub(super) fn parsed_page_key(
+        &self,
+        parsed: &dyn crate::query::Query,
+    ) -> Option<(Field, String)> {
+        let parsed = match parsed.should_children() {
+            Some([only]) => only.as_ref(),
+            _ => parsed,
+        };
         let QueryDecomposition::TextTerm(info) = parsed.decompose() else {
             return None;
         };
