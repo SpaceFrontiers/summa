@@ -307,6 +307,13 @@ message Reranker {
   uint32 matryoshka_dims = 8;          // Matryoshka pre-filter dims (0 = disabled)
   bytes binary_vector = 9;             // Query vector (packed bits, for binary dense fields)
   float rrf_k = 10;                    // Reciprocal Rank Fusion k (0 = disabled, typical: 60)
+  // Late interaction (MaxSim) over a multi-value dense field: query vectors of
+  // the field's dimension, one after another. Each scores its best match among
+  // a document's vectors; the document's score is their sum. Excludes vector,
+  // binary_vector, matryoshka_dims and the combiner; hits carry no ordinal
+  // scores. Servers before 2.2.16 ignore the field and reject the request for
+  // its missing vector.
+  repeated float maxsim_vectors = 11;
 }
 
 // Search request/response

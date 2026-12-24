@@ -700,6 +700,7 @@ async fn test_binary_dense_vector_rerank() {
         field: bvec,
         vector: Vec::new(),
         binary_vector: needle_vec.clone(),
+        maxsim_vectors: Vec::new(),
         combiner: crate::query::MultiValueCombiner::Max,
         unit_norm: false,
         matryoshka_dims: None,

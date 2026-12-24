@@ -1305,8 +1305,29 @@ pub fn convert_reranker(
         ));
     }
 
+    let maxsim = !reranker.maxsim_vectors.is_empty();
+
     // Validate query vector
-    if is_binary {
+    if maxsim {
+        // Core checks the vectors against the field; what the request asks for
+        // besides them must not be dropped silently.
+        if is_binary {
+            return Err(format!(
+                "Reranker maxsim_vectors need a dense_vector field; '{}' is binary",
+                reranker.field
+            ));
+        }
+        if !reranker.vector.is_empty() || !reranker.binary_vector.is_empty() {
+            return Err("Reranker maxsim_vectors exclude vector and binary_vector".to_string());
+        }
+        if reranker.combiner != 0
+            || reranker.combiner_temperature != 0.0
+            || reranker.combiner_top_k != 0
+            || reranker.combiner_decay != 0.0
+        {
+            return Err("Reranker combiner does not apply to maxsim_vectors".to_string());
+        }
+    } else if is_binary {
         if reranker.binary_vector.is_empty() {
             return Err(
                 "Reranker binary_vector must not be empty for binary_dense_vector field"
@@ -1393,6 +1414,7 @@ pub fn convert_reranker(
         field,
         vector: reranker.vector.clone(),
         binary_vector: reranker.binary_vector.clone(),
+        maxsim_vectors: reranker.maxsim_vectors.clone(),
         combiner,
         unit_norm,
         matryoshka_dims,
@@ -2367,6 +2389,30 @@ mod tests {
         let mut too_wide = base;
         too_wide.matryoshka_dims = 4;
         assert!(convert_reranker(&too_wide, &schema).is_err());
+    }
+
+    #[test]
+    fn maxsim_reranker_takes_several_vectors_and_nothing_beside_them() {
+        let schema = dense_test_schema(17);
+        let base = proto::Reranker {
+            field: "embedding".to_string(),
+            maxsim_vectors: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            ..Default::default()
+        };
+        let config = convert_reranker(&base, &schema).unwrap();
+        assert_eq!(config.maxsim_vectors, base.maxsim_vectors);
+        assert!(config.vector.is_empty() && config.unit_norm);
+
+        let with = |change: fn(&mut proto::Reranker)| {
+            let mut reranker = base.clone();
+            change(&mut reranker);
+            convert_reranker(&reranker, &schema)
+                .map(|_| ())
+                .unwrap_err()
+        };
+        assert!(with(|r| r.vector = vec![1.0, 0.0, 0.0]).contains("exclude"));
+        assert!(with(|r| r.combiner = 1).contains("combiner"));
+        assert!(with(|r| r.combiner_top_k = 3).contains("combiner"));
     }
 
     #[test]

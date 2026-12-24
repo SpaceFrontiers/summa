@@ -210,6 +210,7 @@ export function buildReranker(reranker: Reranker): PbReranker {
     matryoshkaDims: reranker.matryoshkaDims ?? 0,
     binaryVector: reranker.binaryVector ?? new Uint8Array(0),
     rrfK: reranker.rrfK ?? 0,
+    maxsimVectors: reranker.maxsimVectors ?? [],
   };
 }
 

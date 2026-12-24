@@ -3432,7 +3432,7 @@ fn fused_dot_norm_f16(query_f16: &[u16], vec_f16: &[u16], dim: usize) -> (f32, f
 }
 
 #[inline]
-fn fused_dot_norm_u8(query: &[f32], vec_u8: &[u8], dim: usize) -> (f32, f32) {
+pub(crate) fn fused_dot_norm_u8(query: &[f32], vec_u8: &[u8], dim: usize) -> (f32, f32) {
     QuantU8Kernel::resolve().fused_dot_norm(query, vec_u8, dim)
 }
 

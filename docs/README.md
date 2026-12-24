@@ -13,6 +13,7 @@
 - [Paged HTTP text search in WebAssembly](paged-text-wasm.md)
 - [Formula ranking, backfill, and diagnostics](candidate-rescoring.md)
 - [Passage evidence for document nominations](document-nominated-passages.md)
+- [MaxSim reranking (late interaction)](maxsim-reranking.md)
 - [Web UI configuration](ux-config.md)
 
 ## Operations

@@ -127,6 +127,7 @@ class Reranker(TypedDict, total=False):
     matryoshka_dims: int
     binary_vector: bytes  # packed-bit query vector (for binary dense fields)
     rrf_k: float  # Reciprocal Rank Fusion k (0 = disabled, typical: 60)
+    maxsim_vectors: list[float]  # late-interaction query vectors, one after another
 
 
 # =============================================================================
