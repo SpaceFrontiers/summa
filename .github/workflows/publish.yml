@@ -244,7 +244,7 @@ jobs:
           toolchain: 1.98.1
       - uses: astral-sh/setup-uv@v5
       - name: Build source distribution
-        run: uvx --from maturin maturin sdist --manifest-path summa-mal-python/Cargo.toml --out dist
+        run: uvx --from maturin==1.16.0 maturin sdist --manifest-path summa-mal-python/Cargo.toml --out dist
       - name: Publish to PyPI
         run: uv publish dist/*
         env:
