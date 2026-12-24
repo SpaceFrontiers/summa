@@ -282,6 +282,8 @@ export interface Reranker {
   binaryVector?: Uint8Array;
   /** Reciprocal Rank Fusion k (0 = disabled, typical: 60) */
   rrfK?: number;
+  /** Late-interaction query vectors, one after another (dense fields) */
+  maxsimVectors?: number[];
 }
 
 // =============================================================================

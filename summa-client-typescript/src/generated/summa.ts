@@ -504,6 +504,15 @@ export interface Reranker {
   binaryVector: Uint8Array;
   /** Reciprocal Rank Fusion k (0 = disabled, typical: 60) */
   rrfK: number;
+  /**
+   * Late interaction (MaxSim) over a multi-value dense field: query vectors of
+   * the field's dimension, one after another. Each scores its best match among
+   * a document's vectors; the document's score is their sum. Excludes vector,
+   * binary_vector, matryoshka_dims and the combiner; hits carry no ordinal
+   * scores. Servers before 2.2.16 ignore the field and reject the request for
+   * its missing vector.
+   */
+  maxsimVectors: number[];
 }
 
 /** Search request/response */
@@ -3811,6 +3820,7 @@ function createBaseReranker(): Reranker {
     matryoshkaDims: 0,
     binaryVector: new Uint8Array(0),
     rrfK: 0,
+    maxsimVectors: [],
   };
 }
 
@@ -3846,6 +3856,13 @@ export const Reranker: MessageFns<Reranker> = {
     }
     if (message.rrfK !== 0) {
       writer.uint32(85).float(message.rrfK);
+    }
+    if (message.maxsimVectors.length !== 0) {
+      writer.uint32(90).fork();
+      for (const v of message.maxsimVectors) {
+        writer.float(v);
+      }
+      writer.join();
     }
     return writer;
   },
@@ -3945,6 +3962,24 @@ export const Reranker: MessageFns<Reranker> = {
             message.rrfK = reader.float();
             continue;
           }
+          case 11: {
+            if (tag === 93) {
+              message.maxsimVectors.push(reader.float());
+
+              continue;
+            }
+
+            if (tag === 90) {
+              const end2 = reader.uint32() + reader.pos;
+              while (reader.pos < end2) {
+                message.maxsimVectors.push(reader.float());
+              }
+
+              continue;
+            }
+
+            break;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -3992,6 +4027,11 @@ export const Reranker: MessageFns<Reranker> = {
         : isSet(object.rrf_k)
         ? globalThis.Number(object.rrf_k)
         : 0,
+      maxsimVectors: globalThis.Array.isArray(object?.maxsimVectors)
+        ? object.maxsimVectors.map((e: any) => globalThis.Number(e))
+        : globalThis.Array.isArray(object?.maxsim_vectors)
+        ? object.maxsim_vectors.map((e: any) => globalThis.Number(e))
+        : [],
     };
   },
 
@@ -4024,6 +4064,9 @@ export const Reranker: MessageFns<Reranker> = {
     if (message.rrfK !== 0) {
       obj.rrfK = floatToJson(message.rrfK);
     }
+    if (message.maxsimVectors?.length) {
+      obj.maxsimVectors = message.maxsimVectors.map((e) => floatToJson(e));
+    }
     return obj;
   },
 
@@ -4041,6 +4084,7 @@ export const Reranker: MessageFns<Reranker> = {
     message.matryoshkaDims = object.matryoshkaDims ?? 0;
     message.binaryVector = object.binaryVector ?? new Uint8Array(0);
     message.rrfK = object.rrfK ?? 0;
+    message.maxsimVectors = object.maxsimVectors?.map((e) => e) || [];
     return message;
   },
 };
