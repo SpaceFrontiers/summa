@@ -53,5 +53,11 @@ rerankers. Over a limit the request fails; nothing is cut silently.
 Candidates are grouped by segment (eight at once) and read in stored order in
 batches of at most 4,096 vectors and 8 MiB. Scoring runs on the search pool
 document by document, so one document's vectors stay in the processor's cache
-while every query vector passes over them, with the SIMD kernels of the dense
-reranker. Native and async directories take the same path.
+while every query vector passes over them.
+
+For `uint8` fields the query vectors are cut to signed bytes as well, and
+whole-number dot products find each one's best stored vector: 32 values per
+instruction with AVX-VNNI or AVX-512 VNNI, 16 with AVX2, eight stored vectors
+side by side. Only the best one is then scored exactly, so scores are those of
+the dense reranker. A near tie may go to the runner-up, within the rounding of
+the query. Other element types use the kernels of the dense reranker. Native and async directories take the same path.

@@ -5,11 +5,14 @@
 //! sum of those. Candidates come from another query: nothing here nominates.
 //! See `docs/maxsim-reranking.md`.
 
+mod bytes;
+
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use futures::{StreamExt, TryStreamExt};
 use rustc_hash::FxHashMap;
 
+use self::bytes::{ByteQuery, Kernel};
 use super::{
     MAX_CONCURRENT_RERANK_SEGMENTS, PrecompQuery, RerankerConfig, apply_rrf, plan_flat_read_runs,
     read_flat_vector_runs, report_skipped_candidates, rerank_batch_len, reserve_rerank_vectors,
@@ -27,12 +30,22 @@ const MAX_MAXSIM_COMPARISONS: usize = 16_000_000;
 /// The query vectors with what the kernels need computed once.
 struct PreparedQuery<'a> {
     rows: Vec<PreparedRow<'a>>,
+    kernel: Kernel,
+}
+
+/// Room for what is computed of one piece.
+#[derive(Default)]
+struct Workspace {
+    scores: Vec<f32>,
+    dots: Vec<i32>,
+    inv_norms: Vec<f32>,
 }
 
 struct PreparedRow<'a> {
     vector: &'a [f32],
     inv_norm: f32,
     f16: Vec<u16>,
+    bytes: ByteQuery,
 }
 
 impl<'a> PreparedQuery<'a> {
@@ -49,32 +62,121 @@ impl<'a> PreparedQuery<'a> {
                         simd::fast_inv_sqrt(norm)
                     },
                     f16: vector.iter().map(|&v| simd::f32_to_f16(v)).collect(),
+                    bytes: ByteQuery::new(vector),
                 }
             })
             .collect();
-        Self { rows }
+        Self {
+            rows,
+            kernel: Kernel::resolve(),
+        }
     }
 
-    /// Raises each query vector's best score to its best among `raw`.
+    /// Raises each query vector's best score to its best among `raw`, which
+    /// holds `count` stored vectors.
     fn raise(
+        &self,
+        raw: &[u8],
+        count: usize,
+        quant: crate::dsl::DenseVectorQuantization,
+        unit_norm: bool,
+        workspace: &mut Workspace,
+        best: &mut [f32],
+    ) -> crate::error::Result<()> {
+        if quant == crate::dsl::DenseVectorQuantization::UInt8 {
+            return self.raise_bytes(raw, count, unit_norm, workspace, best);
+        }
+        workspace.scores.resize(count, 0.0);
+        for (row, best) in self.rows.iter().zip(best) {
+            row.score(raw, quant, unit_norm, &mut workspace.scores)?;
+            *best = workspace
+                .scores
+                .iter()
+                .fold(*best, |best, &score| best.max(score));
+        }
+        Ok(())
+    }
+
+    /// Whole numbers find the best stored vector, and only that one is scored
+    /// like any other dense vector.
+    fn raise_bytes(
+        &self,
+        raw: &[u8],
+        count: usize,
+        unit_norm: bool,
+        workspace: &mut Workspace,
+        best: &mut [f32],
+    ) -> crate::error::Result<()> {
+        let Some(dim) = self.rows.first().map(|row| row.vector.len()) else {
+            return Ok(());
+        };
+        let Workspace {
+            dots, inv_norms, ..
+        } = workspace;
+        dots.resize(count, 0);
+        if !unit_norm {
+            inv_norms.clear();
+            inv_norms.extend(raw.chunks_exact(dim).map(|vector| {
+                let (_, norm) = simd::fused_dot_norm_u8(self.rows[0].vector, vector, dim);
+                if norm < f32::EPSILON {
+                    0.0
+                } else {
+                    simd::fast_inv_sqrt(norm)
+                }
+            }));
+        }
+        for (row, best) in self.rows.iter().zip(best) {
+            self.kernel.dots(&row.bytes.values, raw, dots);
+            let winner = if unit_norm {
+                position_of_largest(dots.iter().copied())
+            } else {
+                // A stored byte is `value * 127.5 + 127.5`.
+                let scale = row.bytes.scale / 127.5;
+                let score = |(&dot, inv_norm): (&i32, &f32)| {
+                    (dot as f32 * scale - row.bytes.sum) * inv_norm
+                };
+                position_of_largest(dots.iter().zip(&*inv_norms).map(score))
+            };
+            let Some(winner) = winner else { continue };
+            let mut score = [0.0];
+            row.score(
+                &raw[winner * dim..(winner + 1) * dim],
+                crate::dsl::DenseVectorQuantization::UInt8,
+                unit_norm,
+                &mut score,
+            )?;
+            *best = best.max(score[0]);
+        }
+        Ok(())
+    }
+}
+
+impl PreparedRow<'_> {
+    fn score(
         &self,
         raw: &[u8],
         quant: crate::dsl::DenseVectorQuantization,
         unit_norm: bool,
         scores: &mut [f32],
-        best: &mut [f32],
     ) -> crate::error::Result<()> {
-        for (row, best) in self.rows.iter().zip(best) {
-            let query = PrecompQuery {
-                query: row.vector,
-                inv_norm_q: row.inv_norm,
-                query_f16: &row.f16,
-            };
-            score_batch_precomp(&query, raw, quant, row.vector.len(), scores, unit_norm)?;
-            *best = scores.iter().fold(*best, |best, &score| best.max(score));
-        }
-        Ok(())
+        let query = PrecompQuery {
+            query: self.vector,
+            inv_norm_q: self.inv_norm,
+            query_f16: &self.f16,
+        };
+        score_batch_precomp(&query, raw, quant, self.vector.len(), scores, unit_norm)
     }
+}
+
+/// The first of the largest values.
+fn position_of_largest<T: PartialOrd + Copy>(values: impl Iterator<Item = T>) -> Option<usize> {
+    let mut largest: Option<(usize, T)> = None;
+    for (at, value) in values.enumerate() {
+        if largest.is_none_or(|(_, found)| value > found) {
+            largest = Some((at, value));
+        }
+    }
+    largest.map(|(at, _)| at)
 }
 
 /// Consecutive stored vectors of one candidate; more than a batch holds make
@@ -204,7 +306,7 @@ pub(super) async fn rerank_maxsim<D: crate::directories::Directory + 'static>(
                     .max()
                     .unwrap_or(0);
                 let mut raw_buf = vec![0u8; largest * vbs];
-                let mut scores = vec![0f32; largest];
+                let mut workspace = Workspace::default();
                 let mut best = vec![f32::NEG_INFINITY; query.rows.len()];
                 let mut runs = Vec::new();
                 scored.reserve(pieces.len());
@@ -228,9 +330,10 @@ pub(super) async fn rerank_maxsim<D: crate::directories::Directory + 'static>(
                             let end = offset + piece.count;
                             query.raise(
                                 &raw[offset * vbs..end * vbs],
+                                piece.count,
                                 flat.quantization,
                                 config.unit_norm,
-                                &mut scores[..piece.count],
+                                &mut workspace,
                                 &mut best,
                             )?;
                             offset = end;
