@@ -1,11 +1,17 @@
 //! L2 reranker: rerank L1 candidates by exact dense vector distance on stored vectors
 //!
+//! Late interaction (several query vectors, MaxSim) lives in [`maxsim`].
+//!
 //! Optimized for throughput:
 //! - Candidates grouped by segment for batched I/O
 //! - Flat indexes sorted for sequential mmap access (OS readahead)
 //! - Bounded SIMD batches (not per-candidate scoring or unbounded raw buffers)
 //! - Reusable per-segment scratch buffers
 //! - unit_norm fast path: skip per-vector norm when vectors are pre-normalized
+
+mod maxsim;
+
+pub use maxsim::MAX_MAXSIM_QUERY_VECTORS;
 
 use futures::{StreamExt, TryStreamExt};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -33,6 +39,7 @@ const MAX_CONCURRENT_RERANK_SEGMENTS: usize = 8;
 enum RerankerKind {
     Dense,
     Binary,
+    MaxSim { dim: usize },
 }
 
 fn validate_reranker_config<D: crate::directories::Directory + 'static>(
@@ -46,9 +53,15 @@ fn validate_reranker_config<D: crate::directories::Directory + 'static>(
         )));
     }
     config.combiner.validate().map_err(crate::Error::Query)?;
-    if config.vector.is_empty() == config.binary_vector.is_empty() {
+    let given = [
+        !config.vector.is_empty(),
+        !config.binary_vector.is_empty(),
+        !config.maxsim_vectors.is_empty(),
+    ];
+    if given.into_iter().filter(|&given| given).count() != 1 {
         return Err(crate::Error::Query(
-            "reranker must provide exactly one of vector or binary_vector".to_string(),
+            "reranker must provide exactly one of vector, binary_vector or maxsim_vectors"
+                .to_string(),
         ));
     }
 
@@ -103,7 +116,29 @@ fn validate_reranker_config<D: crate::directories::Directory + 'static>(
             entry.name
         ))
     })?;
-    if config.vector.len() != field_config.dim {
+    let maxsim = !config.maxsim_vectors.is_empty();
+    if maxsim {
+        let values = config.maxsim_vectors.len();
+        if field_config.dim == 0 || !values.is_multiple_of(field_config.dim) {
+            return Err(crate::Error::Query(format!(
+                "reranker maxsim_vectors hold {values} values, not a multiple of field '{}' \
+                 dimension {}",
+                entry.name, field_config.dim
+            )));
+        }
+        let rows = values / field_config.dim;
+        if rows > MAX_MAXSIM_QUERY_VECTORS {
+            return Err(crate::Error::Query(format!(
+                "reranker maxsim_vectors hold {rows} vectors; at most {MAX_MAXSIM_QUERY_VECTORS} \
+                 are allowed"
+            )));
+        }
+        if config.matryoshka_dims.is_some() {
+            return Err(crate::Error::Query(
+                "reranker matryoshka_dims is not supported with maxsim_vectors".to_string(),
+            ));
+        }
+    } else if config.vector.len() != field_config.dim {
         return Err(crate::Error::Query(format!(
             "reranker vector dimension {} does not match field '{}' dimension {}",
             config.vector.len(),
@@ -114,6 +149,7 @@ fn validate_reranker_config<D: crate::directories::Directory + 'static>(
     if let Some((index, value)) = config
         .vector
         .iter()
+        .chain(&config.maxsim_vectors)
         .enumerate()
         .find(|(_, value)| !value.is_finite())
     {
@@ -135,7 +171,13 @@ fn validate_reranker_config<D: crate::directories::Directory + 'static>(
             field_config.dim
         )));
     }
-    Ok(RerankerKind::Dense)
+    Ok(if maxsim {
+        RerankerKind::MaxSim {
+            dim: field_config.dim,
+        }
+    } else {
+        RerankerKind::Dense
+    })
 }
 
 fn reserve_rerank_vectors(
@@ -341,6 +383,11 @@ pub struct RerankerConfig {
     /// Query vector (packed bits, for binary dense fields).
     /// When non-empty, Hamming distance scoring is used instead of cosine.
     pub binary_vector: Vec<u8>,
+    /// Late interaction: query vectors of the dense field's dimension, one
+    /// after another. Each scores its best match among a document's vectors
+    /// and the document's score is the sum; `combiner` is not used and no
+    /// ordinal scores are returned.
+    pub maxsim_vectors: Vec<f32>,
     /// How to combine scores for multi-valued documents
     pub combiner: MultiValueCombiner,
     /// Whether stored vectors are pre-normalized to unit L2 norm.
@@ -452,9 +499,16 @@ pub async fn rerank<D: crate::directories::Directory + 'static>(
         return Ok(Vec::new());
     }
 
-    // Dispatch: binary vector → Hamming, f32 vector → cosine/dot.
-    if kind == RerankerKind::Binary {
-        return rerank_binary(searcher, candidates, config, final_limit).await;
+    // Dispatch: binary vector → Hamming, several vectors → MaxSim, one f32
+    // vector → cosine/dot.
+    match kind {
+        RerankerKind::Binary => {
+            return rerank_binary(searcher, candidates, config, final_limit).await;
+        }
+        RerankerKind::MaxSim { dim } => {
+            return maxsim::rerank_maxsim(searcher, candidates, config, dim, final_limit).await;
+        }
+        RerankerKind::Dense => {}
     }
 
     let t0 = std::time::Instant::now();
@@ -1122,6 +1176,7 @@ mod tests {
             field: Field(0),
             vector,
             binary_vector: Vec::new(),
+            maxsim_vectors: Vec::new(),
             combiner,
             unit_norm: false,
             matryoshka_dims: None,

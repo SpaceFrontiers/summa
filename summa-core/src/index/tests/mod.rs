@@ -6,6 +6,7 @@ mod boolean;
 mod chunked;
 mod config_policy;
 mod maintenance;
+mod maxsim;
 mod merge;
 mod merge_bounds;
 mod physical_ties;

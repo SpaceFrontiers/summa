@@ -607,6 +607,12 @@ fn validate_search_request_shape(
             shape.max_dense_query_dims,
         )?;
         budget.add_vector(
+            "Reranker.maxsim_vectors",
+            reranker.maxsim_vectors.len(),
+            std::mem::size_of::<f32>(),
+            shape.max_dense_query_dims,
+        )?;
+        budget.add_vector(
             "Reranker.binary_vector",
             reranker.binary_vector.len(),
             1,
