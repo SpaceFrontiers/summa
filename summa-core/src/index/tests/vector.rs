@@ -2300,13 +2300,14 @@ async fn test_ivf_tq_end_to_end_with_merge() {
         "IVF-TQ recall@{k} with full probing must stay high, got {recall}"
     );
 
-    // Merge: payloads byte-copy and results survive doc-base remapping.
+    // Merge: runs are joined by leaf and results survive doc-base remapping.
+    let old_segments = segments;
     let mut writer = IndexWriter::open(dir.clone(), config.clone())
         .await
         .unwrap();
     writer.force_merge().await.unwrap();
     drop(writer);
-    let index = Index::open(dir, config).await.unwrap();
+    let index = Index::open(dir.clone(), config.clone()).await.unwrap();
     let segments = index.segment_readers().await.unwrap();
     assert_eq!(segments.len(), 1);
     assert!(
@@ -2314,7 +2315,12 @@ async fn test_ivf_tq_end_to_end_with_merge() {
             segments[0].vector_indexes().get(&embedding.0),
             Some(crate::segment::VectorIndex::IvfTq { .. })
         ),
-        "merged segment must keep its IVF-TQ payload (byte-copy merge)"
+        "merged segment must keep its IVF-TQ payload"
+    );
+    assert_eq!(
+        segments[0].ann_health(embedding).unwrap().fragmentation(),
+        1.0,
+        "a merge must leave one run per leaf"
     );
     let reader = index.reader().await.unwrap();
     let searcher = reader.searcher().await.unwrap();
@@ -2331,6 +2337,75 @@ async fn test_ivf_tq_end_to_end_with_merge() {
         target_title.as_str(),
         "doc bases must survive the merge"
     );
+
+    use crate::directories::{Directory, DirectoryWriter};
+    // Earlier versions only copied runs when merging. Put such a payload into
+    // the merged segment: a reorder must turn it into what a merge writes now.
+    let path = crate::segment::SegmentFiles::new(segments[0].meta().id).vectors;
+    let read = async |path: &std::path::Path| {
+        let file = dir.open_read(path).await.unwrap();
+        file.read_bytes().await.unwrap().as_slice().to_vec()
+    };
+    let joined = read(&path).await;
+    let ann = |segment: &crate::segment::SegmentReader| match segment
+        .vector_indexes()
+        .get(&embedding.0)
+    {
+        Some(crate::segment::VectorIndex::IvfTq { index, .. }) => index.get().clone(),
+        _ => panic!("IVF-TQ payload expected"),
+    };
+    let first_row = |segment: &std::sync::Arc<crate::segment::SegmentReader>| {
+        let flat = segment.flat_vectors().get(&embedding.0).unwrap().clone();
+        async move { flat.read_vectors_batch(0, 1).await.unwrap().to_vec() }
+    };
+    let merged_first = first_row(&segments[0]).await;
+    let mut sources = Vec::new();
+    for segment in &old_segments {
+        let position = usize::from(first_row(segment).await != merged_first);
+        sources.push((position, ann(segment), segment.num_docs()));
+    }
+    sources.sort_by_key(|(position, ..)| *position);
+    let runs = [(&sources[0].1, 0), (&sources[1].1, sources[0].2)];
+    let mut copied = Vec::new();
+    crate::segment::write_merged_ann(&runs, &mut copied).unwrap();
+    use crate::segment::format::{DenseVectorTocEntry, read_dense_toc, write_dense_toc_and_footer};
+    let footer = joined.len() - 16;
+    let toc = u64::from_le_bytes(joined[footer..footer + 8].try_into().unwrap()) as usize;
+    let entries = read_dense_toc(&joined[toc..footer], 2).unwrap();
+    let (old_ann, flat) = (&entries[0], &entries[1]);
+    assert_eq!(old_ann.offset, 0);
+    let flat_offset = copied.len().next_multiple_of(8);
+    let mut fragmented = copied.clone();
+    fragmented.resize(flat_offset, 0);
+    fragmented.extend_from_slice(&joined[flat.offset as usize..][..flat.size as usize]);
+    let toc_offset = fragmented.len() as u64;
+    let entry = |old: &DenseVectorTocEntry, offset: usize, size: usize| DenseVectorTocEntry {
+        field_id: old.field_id,
+        index_type: old.index_type,
+        offset: offset as u64,
+        size: size as u64,
+    };
+    let entries = [
+        entry(old_ann, 0, copied.len()),
+        entry(flat, flat_offset, flat.size as usize),
+    ];
+    write_dense_toc_and_footer(&mut fragmented, toc_offset, &entries).unwrap();
+    dir.write(&path, &fragmented).await.unwrap();
+
+    let index = Index::open(dir.clone(), config.clone()).await.unwrap();
+    let health = index.segment_readers().await.unwrap()[0]
+        .ann_health(embedding)
+        .unwrap();
+    assert!(health.fragmentation() > 1.0);
+    let mut writer = IndexWriter::open(dir.clone(), config.clone())
+        .await
+        .unwrap();
+    writer.reorder().await.unwrap();
+    drop(writer);
+    let index = Index::open(dir.clone(), config).await.unwrap();
+    let segments = index.segment_readers().await.unwrap();
+    let path = crate::segment::SegmentFiles::new(segments[0].meta().id).vectors;
+    assert!(read(&path).await == joined, "reorder differs from a merge");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

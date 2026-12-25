@@ -100,7 +100,8 @@ ANN-backed exact vectors; `flat_vectors` remains the logical vector count for
 both layouts. `payload_bytes` counts ANN codes, including SOAR secondary
 assignments. These are storage sizes, not claims about heap or page residency.
 
-Normal binary merge coalesces runs to one per occupied cluster whenever its
+Normal binary, ScaNN and IVF-TQ merges coalesce runs to one per occupied cluster;
+IVF-TQ and ScaNN AH repack their blocks. A binary merge does so whenever its
 sources overlap, copying codes and lookup rows unchanged; only document labels
 and span offsets are remapped. New binary merge outputs therefore report
 fragmentation 1.0. Segments merged by earlier versions can remain fragmented

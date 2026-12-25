@@ -417,15 +417,15 @@ impl AnnDiskIndex {
             - ANN_HEADER_SIZE
     }
 
-    /// Upper bound for binary coalescing directories, span metadata, and
+    /// Upper bound for coalescing directories, span metadata, and
     /// document-rebase scratch. The lookup sorter has a separate budget.
     #[cfg(feature = "native")]
-    pub(crate) fn binary_compaction_scratch_bytes(&self) -> io::Result<usize> {
+    pub(crate) fn compaction_scratch_bytes(&self) -> io::Result<usize> {
         self.runs
             .len()
             .checked_mul(2 * (std::mem::size_of::<RunRecord>() + std::mem::size_of::<(u64, u32)>()))
             .and_then(|bytes| bytes.checked_add(DOC_ID_REWRITE_CHUNK * 4 + 4096))
-            .ok_or_else(|| invalid_data("binary compaction scratch size overflow"))
+            .ok_or_else(|| invalid_data("ANN compaction scratch size overflow"))
     }
 
     pub(super) fn exact_location_spans(
@@ -3600,8 +3600,8 @@ pub(crate) fn write_merged_ann_cancellable(
 ///
 /// Byte-copy preserves every source run, so the merged fragmentation is
 /// `total runs / distinct non-empty clusters` — computable exactly from the
-/// in-memory directories before writing a byte. Float AH uses this to select
-/// leaf-wise compaction; binary merge reports fragmentation and copies extents.
+/// in-memory directories before writing a byte. Merges use this to select
+/// leaf-wise compaction.
 #[cfg(feature = "native")]
 pub(crate) fn predicted_merge_fragmentation(sources: &[(&AnnDiskIndex, u32)]) -> f64 {
     let mut total_runs = 0usize;
@@ -3658,7 +3658,7 @@ fn matching_runs(
         .filter(move |run| run.prefix_only == prefix_only)
 }
 
-/// Cluster-major compacting merge for exact-binary and ScaNN-AH payloads.
+/// Cluster-major compacting merge for exact-binary, ScaNN-AH and IVF-TQ payloads.
 ///
 /// The byte-copy merge keeps each source payload as one physical extent, so a
 /// logical cluster's postings scatter across up to `sources.len()` extents —
@@ -3675,9 +3675,11 @@ fn matching_runs(
 /// ScaNN AH codes are decoded one row at a time into a single 32-row scratch
 /// block and repacked, because FastScan block/tail boundaries are run-local.
 ///
-/// TQ payloads also pack codes into fixed-lane blocks, but their quantized
-/// representation is intentionally outside this ScaNN compactor; TQ merges
-/// stay byte-copy.
+/// IVF-TQ codes are packed in 16-row blocks whose last one is padded, so a run
+/// of one row costs as much as a run of sixteen: an index that grows by small
+/// commits was measured at 4.4 times its joined size. Its rows are also ordered
+/// by residual scale, which the scan relies on to stop early; see
+/// [`join_ivf_tq_runs`]. Flat TQ has one cluster and stays byte-copy.
 ///
 /// Normal merges use this whenever the output would be fragmented. Binary
 /// codes move as whole source runs; `relocations` records where, so the
@@ -3699,10 +3701,10 @@ pub(crate) fn write_compacted_ann_cancellable(
     };
     if !matches!(
         first.header.kind,
-        AnnKind::BinaryIvf | AnnKind::ScannBinary | AnnKind::ScannAh
+        AnnKind::BinaryIvf | AnnKind::ScannBinary | AnnKind::ScannAh | AnnKind::IvfTq
     ) {
         return Err(invalid_data(
-            "ANN run compaction is only defined for exact binary and ScaNN AH payloads",
+            "ANN run compaction is only defined for exact binary, ScaNN AH and IVF-TQ payloads",
         ));
     }
     let mut header = first.header.clone();
@@ -3718,9 +3720,9 @@ pub(crate) fn write_compacted_ann_cancellable(
             .checked_add(source.header.vector_count)
             .ok_or_else(|| invalid_data("compacted ANN vector count overflows usize"))?;
     }
-    if relocations.is_some() && header.kind == AnnKind::ScannAh {
+    if relocations.is_some() && matches!(header.kind, AnnKind::ScannAh | AnnKind::IvfTq) {
         return Err(invalid_data(
-            "ScaNN AH codes are repacked, so their positions cannot be relocated",
+            "block-packed codes are repacked, so their positions cannot be relocated",
         ));
     }
     validate_header(&header)?;
@@ -3752,9 +3754,30 @@ pub(crate) fn write_compacted_ann_cancellable(
             break;
         };
 
+        if header.kind == AnnKind::IvfTq {
+            let mut runs = Vec::new();
+            for (source_index, &(source, segment_base)) in sources.iter().enumerate() {
+                for run in matching_runs(source, cursors[source_index], cluster_id, false) {
+                    let base = run
+                        .doc_base
+                        .checked_add(segment_base)
+                        .ok_or_else(|| invalid_data("compacted ANN document base overflows u32"))?;
+                    runs.push(ScaledRun::new(source, run, base));
+                }
+            }
+            let record =
+                join_ivf_tq_runs(cluster_id, &runs, &header, offset, writer, cancellation)?;
+            offset = checked_advance(record.codes_offset, record.codes_len as usize)?;
+            records.push(record);
+        }
+
         // A cluster coalesces into at most two runs: its full runs, then its
         // prefix-only SOAR runs (only binary IVF prefix layouts have those).
-        for prefix_only in [false, true] {
+        let kinds: &[bool] = match header.kind {
+            AnnKind::IvfTq => &[],
+            _ => &[false, true],
+        };
+        for &prefix_only in kinds {
             let matching = |source, cursor| matching_runs(source, cursor, cluster_id, prefix_only);
             if sources
                 .iter()
@@ -3939,6 +3962,155 @@ pub(crate) fn write_compacted_ann_cancellable(
         relocations.finish();
     }
     finish_layout(writer, offset, &records)
+}
+
+/// One IVF-TQ run with what is needed to read its rows.
+#[cfg(feature = "native")]
+struct ScaledRun<'a> {
+    bytes: &'a [u8],
+    codes: &'a [u8],
+    run: &'a AnnRun,
+    base: u32,
+    block_bytes: usize,
+}
+
+#[cfg(feature = "native")]
+impl<'a> ScaledRun<'a> {
+    fn new(source: &'a AnnDiskIndex, run: &'a AnnRun, base: u32) -> Self {
+        let bytes = source.raw.as_slice();
+        Self {
+            bytes,
+            codes: &bytes[run.codes.clone()],
+            run,
+            base,
+            block_bytes: crate::structures::vector::quantization::tq_ivf_block_bytes(
+                source.header.code_size,
+            ),
+        }
+    }
+
+    /// The residual scale of a row as an integer in `f32::total_cmp` order.
+    fn scale(&self, row: usize) -> i32 {
+        use crate::structures::vector::quantization::TQ_BLOCK_LANES;
+        let at = row / TQ_BLOCK_LANES * self.block_bytes
+            + row % TQ_BLOCK_LANES * std::mem::size_of::<f32>();
+        let bits = read_u32(self.codes, at) as i32;
+        bits ^ (((bits >> 31) as u32) >> 1) as i32
+    }
+}
+
+/// `(run, row, scale)` of all rows by descending residual scale. Equal scales
+/// keep the order of the runs, as if all rows had been built together.
+#[cfg(feature = "native")]
+fn by_scale<'a>(
+    runs: &'a [ScaledRun<'a>],
+) -> impl Iterator<Item = (&'a ScaledRun<'a>, usize, i32)> {
+    let mut heads: BinaryHeap<(i32, Reverse<usize>, usize)> = runs
+        .iter()
+        .enumerate()
+        .map(|(index, run)| (run.scale(0), Reverse(index), 0))
+        .collect();
+    std::iter::from_fn(move || {
+        let mut head = heads.peek_mut()?;
+        let (scale, Reverse(index), row) = *head;
+        let run = &runs[index];
+        if row + 1 < run.run.count {
+            *head = (run.scale(row + 1), Reverse(index), row + 1);
+        } else {
+            std::collections::binary_heap::PeekMut::pop(head);
+        }
+        Some((run, row, scale))
+    })
+}
+
+/// Write the runs of one IVF-TQ cluster as a single run.
+///
+/// The scan takes the first scale of a block as the bound for the rest of the
+/// run, so rows are merged by scale; appending run after run would make it
+/// stop too early and lose results. Each column is written in a pass of its
+/// own, which keeps scratch bounded by the number of runs, not of rows.
+/// Scales, gammas and codes keep their bits.
+#[cfg(feature = "native")]
+fn join_ivf_tq_runs(
+    cluster_id: u32,
+    runs: &[ScaledRun<'_>],
+    header: &AnnDiskHeader,
+    doc_ids_offset: u64,
+    writer: &mut (impl Write + ?Sized),
+    cancellation: Option<&std::sync::atomic::AtomicBool>,
+) -> io::Result<RunRecord> {
+    let is_cancelled =
+        || cancellation.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+    let cancelled = || io::Error::new(io::ErrorKind::Interrupted, "ANN compaction cancelled");
+    let count = runs
+        .iter()
+        .try_fold(0u32, |sum, run| {
+            sum.checked_add(u32::try_from(run.run.count).ok()?)
+        })
+        .ok_or_else(|| invalid_data("compacted ANN run exceeds u32 vectors"))?;
+    let rows = count as usize;
+    let mut scratch = Vec::with_capacity(rows.min(DOC_ID_REWRITE_CHUNK) * 4);
+    let mut max_doc_id = 0u32;
+    let mut previous = i32::MAX;
+    for (run, row, scale) in by_scale(runs) {
+        if scale > previous {
+            return Err(invalid_data("IVF-TQ run is not ordered by residual scale"));
+        }
+        previous = scale;
+        let doc_id = run_doc_id_with_base(run.bytes, run.run, row, run.base)?;
+        max_doc_id = max_doc_id.max(doc_id);
+        scratch.extend_from_slice(&doc_id.to_le_bytes());
+        if scratch.len() == DOC_ID_REWRITE_CHUNK * 4 {
+            writer.write_all(&scratch)?;
+            scratch.clear();
+            if is_cancelled() {
+                return Err(cancelled());
+            }
+        }
+    }
+    writer.write_all(&scratch)?;
+    scratch.clear();
+    let ordinals_offset = checked_advance(doc_ids_offset, rows * 4)?;
+    for (run, row, _) in by_scale(runs) {
+        let at = run.run.ordinals.start + row * 2;
+        scratch.extend_from_slice(&run.bytes[at..at + 2]);
+        if scratch.len() == DOC_ID_REWRITE_CHUNK * 4 {
+            writer.write_all(&scratch)?;
+            scratch.clear();
+            if is_cancelled() {
+                return Err(cancelled());
+            }
+        }
+    }
+    writer.write_all(&scratch)?;
+    let codes_offset = checked_advance(ordinals_offset, rows * 2)?;
+    let ordered = by_scale(runs)
+        .enumerate()
+        .take_while(|(at, _)| !at.is_multiple_of(4096) || !is_cancelled())
+        .map(|(_, (run, row, _))| (run.codes, row));
+    let written = crate::structures::vector::quantization::tq_repack_rows(
+        header.code_size,
+        true,
+        ordered,
+        writer,
+    )?;
+    if is_cancelled() {
+        return Err(cancelled());
+    }
+    let codes_len = expected_codes_column_len(header.kind, rows, header.dim, header.code_size)?;
+    if written != codes_len {
+        return Err(invalid_data("compacted ANN code column length mismatch"));
+    }
+    Ok(RunRecord {
+        cluster_id,
+        doc_base: 0,
+        count,
+        max_doc_id,
+        doc_ids_offset,
+        ordinals_offset,
+        codes_offset,
+        codes_len: codes_len as u64,
+    })
 }
 
 /// Where a coalescing merge placed each source run's exact codes.
@@ -4966,14 +5138,9 @@ mod tests {
         }
     }
 
-    /// Compaction is undefined for block-packed TQ codes and must refuse.
+    /// Flat TQ has a single cluster and merges by copying: compaction refuses.
     #[test]
-    fn compaction_refuses_non_binary_payloads() {
-        // A binary payload whose header is rewritten to the TQ kind would not
-        // validate, so exercise the guard through the real gate: any source
-        // list whose first header is not BinaryIvf is refused before a byte
-        // is written. Reuse a TQ payload from the flat-TQ writer used by the
-        // pruning tests.
+    fn compaction_refuses_flat_tq_payloads() {
         let codec = std::sync::Arc::new(crate::structures::TqCodec::new(8));
         let mut builder = crate::structures::TqFlatBuilder::new(codec);
         builder
@@ -6841,6 +7008,151 @@ mod tests {
         }
     }
 
+    /// An index that grew by small commits must end up byte for byte as if it
+    /// had been built at once: rows ordered by scale across the former runs
+    /// (the scan stops early by that order), blocks filled, one run per leaf.
+    #[test]
+    fn joined_ivf_tq_runs_equal_a_payload_built_at_once() {
+        use crate::structures::vector::ivf::{CoarseCentroids, CoarseConfig};
+        use crate::structures::{IvfTqIndex, TqCodec, TqIvfEncodeScratch, TqIvfQueryPlan};
+
+        const DIM: usize = 32;
+        let codec = std::sync::Arc::new(TqCodec::new(DIM));
+        let mut state = 11u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f32 / (1u64 << 31) as f32) - 0.5
+        };
+        let mut vectors: Vec<Vec<f32>> = (0..600)
+            .map(|_| (0..DIM).map(|_| next()).collect())
+            .collect();
+        // Equal vectors have equal scales, in one commit and in several.
+        for copy in [1, 7, 8, 300, 599] {
+            vectors[copy] = vectors[0].clone();
+        }
+        let mut centroids = CoarseCentroids::train(&CoarseConfig::new(DIM, 6), &vectors, "test");
+        centroids.version = crate::structures::mark_ivf_tq_cosine_generation(centroids.version);
+        let build = |vectors: &[Vec<f32>]| {
+            let mut index = IvfTqIndex::new(
+                DIM,
+                IvfRoutingMode::Flat,
+                centroids.version,
+                std::sync::Arc::clone(&codec),
+            );
+            let mut scratch = TqIvfEncodeScratch::default();
+            for (doc, vector) in vectors.iter().enumerate() {
+                index.add_vector(&centroids, doc as u32, 0, vector, &mut scratch);
+            }
+            let mut bytes = Vec::new();
+            write_built_ivf_tq(&index, centroids.num_clusters, &mut bytes).unwrap();
+            bytes
+        };
+        let open = |bytes: Vec<u8>, docs: usize| {
+            AnnDiskIndex::open(OwnedBytes::new(bytes), AnnKind::IvfTq, docs as u32).unwrap()
+        };
+
+        // Commits of 1, 2, 3, … documents.
+        let mut commits = Vec::new();
+        let mut start = 0;
+        while start < vectors.len() {
+            let end = (start + commits.len() % 40 + 1).min(vectors.len());
+            commits.push((open(build(&vectors[start..end]), end - start), start as u32));
+            start = end;
+        }
+        let sources: Vec<_> = commits.iter().map(|(index, base)| (index, *base)).collect();
+        let whole = build(&vectors);
+
+        let mut joined = Vec::new();
+        write_compacted_ann_cancellable(&sources, &mut joined, None, None).unwrap();
+        assert!(joined == whole, "joined commits differ from one build");
+
+        // Runs that earlier merges only copied are joined just the same.
+        let half = sources.len() / 2;
+        let base = sources[half].1;
+        let mut copied = Vec::new();
+        write_merged_ann(&sources[..half], &mut copied).unwrap();
+        let copied = open(copied, base as usize);
+        assert!(copied.health().fragmentation() > 2.0);
+        let mut mixed = vec![(&copied, 0)];
+        mixed.extend_from_slice(&sources[half..]);
+        let mut rejoined = Vec::new();
+        write_compacted_ann_cancellable(&mixed, &mut rejoined, None, None).unwrap();
+        assert!(rejoined == whole, "copied runs differ from one build");
+
+        let mut fragmented = Vec::new();
+        write_merged_ann(&sources, &mut fragmented).unwrap();
+        let (fragmented, joined) = (open(fragmented, vectors.len()), open(joined, vectors.len()));
+        assert_eq!(joined.health().fragmentation(), 1.0);
+        assert!(joined.health().payload_bytes * 2 < fragmented.health().payload_bytes);
+        for query in vectors.iter().step_by(37) {
+            let plan = TqIvfQueryPlan::build(&centroids, &codec, query, 4, IvfRoutingMode::Flat);
+            assert_eq!(
+                joined.search_ivf_tq_distinct(10, &plan).unwrap(),
+                fragmented.search_ivf_tq_distinct(10, &plan).unwrap(),
+            );
+        }
+
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let error =
+            write_compacted_ann_cancellable(&sources, &mut Vec::new(), Some(&cancelled), None)
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        let mut relocations = CodeRelocations::default();
+        write_compacted_ann_cancellable(&sources, &mut Vec::new(), None, Some(&mut relocations))
+            .expect_err("repacked codes have no fixed positions");
+    }
+
+    /// A run whose rows are not ordered would make the scan of the joined run
+    /// skip better rows; it is refused, not repaired.
+    #[test]
+    fn joining_refuses_an_ivf_tq_run_that_is_not_ordered_by_scale() {
+        use crate::structures::vector::quantization::{tq_expected_fingerprint, tq_pack_ivf_block};
+        let payload = |scales: [f32; 2]| {
+            let mut codes = Vec::new();
+            tq_pack_ivf_block(&[&[1; 8], &[2; 8]], &scales, &[0.1, 0.2], 8, &mut codes);
+            let mut bytes = Vec::new();
+            write_built_runs(
+                AnnDiskHeader {
+                    kind: AnnKind::IvfTq,
+                    routing: IvfRoutingMode::Flat,
+                    dim: 8,
+                    code_size: 4,
+                    num_clusters: 1,
+                    quantizer_version: crate::structures::mark_ivf_tq_cosine_generation(42),
+                    codebook_version: tq_expected_fingerprint(8),
+                    vector_count: 2,
+                    prefix_bytes: 0,
+                    spilled: false,
+                },
+                &[BuildRun {
+                    cluster_id: 0,
+                    doc_ids: &[0, 1],
+                    ordinals: &[0, 0],
+                    codes: &codes,
+                    prefix_only: false,
+                }],
+                &mut bytes,
+                None,
+            )
+            .unwrap();
+            AnnDiskIndex::open(OwnedBytes::new(bytes), AnnKind::IvfTq, 2).unwrap()
+        };
+        let (ordered, unordered) = (payload([0.9, 0.3]), payload([0.2, 0.8]));
+        let mut bytes = Vec::new();
+        write_compacted_ann_cancellable(&[(&ordered, 0), (&ordered, 2)], &mut bytes, None, None)
+            .unwrap();
+        let error = write_compacted_ann_cancellable(
+            &[(&ordered, 0), (&unordered, 2)],
+            &mut Vec::new(),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("residual scale"), "{error}");
+    }
+
     #[test]
     fn open_rejects_tq_payload_with_inconsistent_geometry() {
         let (bytes, _) = build_tq_payload(20, 4, 9);
@@ -7370,10 +7682,9 @@ pub(crate) fn write_live_ann(
                 }
                 AnnKind::TqFlat | AnnKind::IvfTq => {
                     crate::structures::vector::quantization::tq_repack_rows(
-                        codes,
                         header.code_size,
                         header.kind == AnnKind::IvfTq,
-                        kept(),
+                        kept().map(|row| (codes, row)),
                         writer,
                     )?;
                 }

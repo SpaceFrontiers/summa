@@ -120,12 +120,13 @@ retrain ANN structures. It preserves `reordered` and the BP attempt counter, but
 clears convergence for a surviving, previously reordered BMP layout because
 filtering changes block membership. See [row deletion](row-deletion.md).
 
-## Standalone binary ANN coalescing
+## Standalone ANN coalescing
 
 Ordinary merges coalesce overlapping binary IVF/ScaNN runs by cluster themselves,
 independently of `reorder_on_merge`: codes, ordinals and lookup rows are copied
 verbatim, and only document labels and lookup span offsets are remapped. No BP
-pass, lookup sort or retraining is involved.
+pass, lookup sort or retraining is involved. IVF-TQ runs are joined by residual
+scale and their blocks repacked, see [TurboQuant](turboquant-quantization.md#merging).
 
 Standalone reorder uses the same encoded-run compactor for segments that are
 still fragmented (for example, merged by an earlier version). This requires no

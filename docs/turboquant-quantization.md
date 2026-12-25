@@ -127,7 +127,26 @@ Because residuals are encoded in absolute rotated space (not per-cluster
 tables), the whole query needs **one** LUT set plus one `⟨q̂,c⟩` scalar per
 probed cluster — plan build is `O(P·16 + nprobe·dim)` instead of IVF-PQ's
 `nprobe` ADC tables (which dominated its measured per-query cost). Blocks are
-`[16 scales][16 gammas][nibbles]`; runs are per-leaf, merges byte-copy.
+`[16 scales][16 gammas][nibbles]`; runs are per-leaf.
+
+### Merging
+
+Rows of a run are ordered by descending `scale`, so the first scale of a block
+bounds the rest of the run and the scan can stop there. The last block of a run
+is padded: a run of one row takes as much space as a run of sixteen.
+
+A merge whose sources share leaves therefore joins the runs of each leaf into
+one, merging rows by scale (equal scales keep source order) and repacking the
+blocks. Assignments, scales, gammas and codes keep their bits, nothing is
+trained or quantized again, and the payload equals, byte for byte, the one a
+single build over the same rows writes. Scratch is bounded by the number of
+runs, not of rows. Copying runs instead, as 2.2.17 and earlier did, left an
+index of 2.7 million 1,024-dim vectors that grew by small commits with 1.15
+million runs, most of a single row: 10.2 GB of codes that take 2.3 GB joined.
+
+Segments merged by earlier versions keep their runs until they are merged
+again, reordered or rebuilt.
+
 On disk `quantizer_version` is the trained centroid generation and
 also carries the cosine-format marker; `codebook_version` carries the codec
 fingerprint. Only centroids are stored as trained artifacts

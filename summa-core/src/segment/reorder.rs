@@ -1,6 +1,6 @@
 //! Standalone segment reorder via Recursive Graph Bisection (BP).
 //!
-//! Copies unchanged segment files and coalesces fragmented binary ANN clusters.
+//! Copies unchanged segment files and coalesces fragmented ANN clusters.
 //! Reorders configured text/BMP fields and repairs bounded Seismic nomination
 //! debt. MaxScore sparse fields are identity-copied.
 //!
@@ -1053,12 +1053,14 @@ pub(crate) async fn reorder_segment<D: Directory + DirectoryWriter>(
     let rewrite_vectors = reader.vector_indexes().iter().any(|(&field, index)| {
         matches!(
             index,
-            super::VectorIndex::BinaryIvf(_) | super::VectorIndex::ScannBinary(_)
+            super::VectorIndex::BinaryIvf(_)
+                | super::VectorIndex::ScannBinary(_)
+                | super::VectorIndex::IvfTq { .. }
         ) && reader
             .ann_health(crate::dsl::Field(field))
             .is_some_and(|h| h.fragmentation() > 1.0)
     });
-    // Copy unchanged segment files; binary ANN coalescing uses the shared
+    // Copy unchanged segment files; ANN run coalescing uses the shared
     // dense writer only when a cluster has multiple runs.
     // Indexed text fields with the `reorder` attribute get their own BP
     // order over their virtual ids; when any is planned the text files are

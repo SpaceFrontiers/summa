@@ -412,8 +412,8 @@ for cosine routing while original stored values remain available for exact
 reranking. `tq` is fully training-free: each segment carries a 4-bit
 compressed payload built at commit with no global artifacts, scanned
 exhaustively with SIMD lookup tables and exact-reranked. Ordinary segment
-merges copy both formats' immutable run columns byte-for-byte and rewrite
-only their compact document-base directory. `flat` remains available for
+merges copy `tq` run columns byte-for-byte and join `ivf_tq` runs by leaf;
+neither trains or quantizes again. `flat` remains available for
 exact brute-force search and as the accumulation format before an `ivf_tq`
 build. `scann` uses an index-wide hierarchical partitioner and shared
 asymmetric-hashing codebook. Every immutable segment references the same
