@@ -22,63 +22,95 @@ pub struct IndexServiceImpl {
     pub registry: Arc<IndexRegistry>,
 }
 
-impl IndexServiceImpl {
-    /// Convert a batch of streaming proto messages to Documents off the async
-    /// runtime (spawn_blocking) and feed them to the index writer.
-    /// Returns (indexed_count, errors, recycled_batch_vec).
-    async fn flush_stream_batch(
-        batch: Vec<IndexDocumentRequest>,
-        schema: &Arc<summa_core::Schema>,
-        writer: &Arc<tokio::sync::RwLock<summa_core::IndexWriter<summa_core::MmapDirectory>>>,
-    ) -> Result<(u32, Vec<DocumentError>, Vec<IndexDocumentRequest>), Status> {
-        let schema = Arc::clone(schema);
-        let (docs, recycled) = tokio::task::spawn_blocking(move || {
-            let mut docs = Vec::with_capacity(batch.len());
-            for req in &batch {
-                match convert_proto_to_document(&req.fields, &schema) {
-                    Ok(doc) => docs.push(doc),
-                    Err(e) => {
-                        warn!("Skipping invalid document in stream batch: {}", e);
-                    }
-                }
-            }
-            let mut recycled = batch;
-            recycled.clear();
-            (docs, recycled)
-        })
-        .await
-        .map_err(|e| Status::internal(format!("Conversion task failed: {}", e)))?;
+type Writer = Arc<tokio::sync::RwLock<summa_core::IndexWriter<summa_core::MmapDirectory>>>;
 
-        let mut count = 0u32;
-        let mut errors = Vec::new();
-        let total_docs = docs.len();
-        let w = writer.read().await;
-        for (i, doc) in docs.into_iter().enumerate() {
-            match w.add_document(doc) {
-                Ok(()) => count += 1,
-                Err(summa_core::Error::DuplicatePrimaryKey(key)) => {
-                    errors.push(DocumentError {
-                        index: i as u32,
-                        error: format!("Duplicate primary key: {}", key),
-                    });
-                }
-                Err(e @ (summa_core::Error::QueueFull | summa_core::Error::CommitInProgress)) => {
-                    warn!(
-                        "Indexing backpressure during stream batch: {e}; indexed {}/{} docs",
-                        count, total_docs
-                    );
-                    break;
-                }
-                Err(e) => {
-                    errors.push(DocumentError {
-                        index: i as u32,
-                        error: e.to_string(),
-                    });
-                }
+/// The index a run of streamed documents goes to.
+struct StreamTarget {
+    index_name: String,
+    schema: Arc<summa_core::Schema>,
+    writer: Writer,
+}
+
+/// Queue documents one by one. Every document not indexed is named in the
+/// errors, numbered from `first_index`; backpressure ends the batch with one
+/// error that covers the rest.
+async fn add_documents(
+    index_name: &str,
+    schema: Arc<summa_core::Schema>,
+    writer: &Writer,
+    documents: Vec<Vec<FieldEntry>>,
+    first_index: u32,
+) -> Result<(u32, Vec<DocumentError>), Status> {
+    let total = documents.len();
+    // Conversion is CPU-bound: keep it off the async runtime.
+    let documents = tokio::task::spawn_blocking(move || {
+        documents
+            .iter()
+            .map(|fields| convert_proto_to_document(fields, &schema))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| Status::internal(format!("Conversion task failed: {}", e)))?;
+
+    let mut indexed = 0u32;
+    let mut errors = Vec::new();
+    // Duplicate primary keys are an expected idempotency conflict: they go to
+    // the caller, but neither cause a server log nor hide an actionable error.
+    let mut failures = 0u32;
+    let mut first_failure = None;
+    let writer = writer.read().await;
+    for (i, document) in documents.into_iter().enumerate() {
+        let mut stop = false;
+        let error = match document.map(|document| writer.add_document(document)) {
+            Ok(Ok(())) => {
+                indexed += 1;
+                continue;
             }
+            Ok(Err(summa_core::Error::DuplicatePrimaryKey(key))) => {
+                format!("Duplicate primary key: {}", key)
+            }
+            Ok(Err(e @ (summa_core::Error::QueueFull | summa_core::Error::CommitInProgress))) => {
+                stop = true;
+                failures += 1;
+                format!(
+                    "Indexing backpressure ({e}) — {} remaining documents skipped",
+                    total - i
+                )
+            }
+            Ok(Err(e)) => {
+                failures += 1;
+                e.to_string()
+            }
+            Err(e) => {
+                failures += 1;
+                e.to_string()
+            }
+        };
+        if failures > 0 && first_failure.is_none() {
+            first_failure = Some(error.clone());
         }
-        Ok((count, errors, recycled))
+        errors.push(DocumentError {
+            index: first_index + i as u32,
+            error,
+        });
+        if stop {
+            break;
+        }
     }
+    drop(writer);
+
+    // Fail loud: a wedged writer once rejected every document and it was only
+    // visible at DEBUG.
+    match first_failure {
+        Some(sample) if indexed == 0 => log::error!(
+            "Batch indexing failed completely: index={index_name}, indexed=0, errors={failures} (first error: {sample})"
+        ),
+        Some(sample) => warn!(
+            "Batch indexed with errors: index={index_name}, indexed={indexed}, errors={failures} (first error: {sample})"
+        ),
+        None => debug!("Batch indexed documents: index={index_name}, indexed={indexed}"),
+    }
+    Ok((indexed, errors))
 }
 
 #[tonic::async_trait]
@@ -114,110 +146,14 @@ impl IndexService for IndexServiceImpl {
 
         let index = self.registry.get_or_open_index(&req.index_name).await?;
         let writer = self.registry.get_writer(&req.index_name).await?;
-        let schema = index.schema();
 
-        // Move CPU-bound proto conversion off the async runtime
-        let proto_docs = req.documents;
-        let (documents, conversion_errors) = tokio::task::spawn_blocking(move || {
-            let mut documents = Vec::with_capacity(proto_docs.len());
-            let mut conversion_errors = 0u32;
-            for named_doc in proto_docs {
-                match convert_proto_to_document(&named_doc.fields, &schema) {
-                    Ok(doc) => documents.push(doc),
-                    Err(_) => conversion_errors += 1,
-                }
-            }
-            (documents, conversion_errors)
-        })
-        .await
-        .map_err(|e| Status::internal(format!("Conversion task failed: {}", e)))?;
-
-        // Index documents individually to collect per-document errors (e.g. duplicate PK)
-        let mut indexed_count = 0u32;
-        let mut doc_errors = Vec::new();
-        let mut loggable_doc_errors = 0u32;
-        let mut first_loggable_error: Option<String> = None;
-        let total_docs = documents.len();
-        {
-            let w = writer.read().await;
-            for (i, doc) in documents.into_iter().enumerate() {
-                match w.add_document(doc) {
-                    Ok(()) => indexed_count += 1,
-                    Err(summa_core::Error::DuplicatePrimaryKey(key)) => {
-                        doc_errors.push(DocumentError {
-                            index: i as u32,
-                            error: format!("Duplicate primary key: {}", key),
-                        });
-                    }
-                    Err(
-                        e @ (summa_core::Error::QueueFull | summa_core::Error::CommitInProgress),
-                    ) => {
-                        let skipped = total_docs - i;
-                        warn!(
-                            "Indexing backpressure during batch_index: {e}; index={}, indexed {}/{} docs, {} skipped",
-                            req.index_name, indexed_count, total_docs, skipped
-                        );
-                        let error = format!(
-                            "Indexing backpressure ({e}) — {} remaining documents skipped",
-                            skipped
-                        );
-                        loggable_doc_errors += 1;
-                        first_loggable_error.get_or_insert_with(|| error.clone());
-                        doc_errors.push(DocumentError {
-                            index: i as u32,
-                            error,
-                        });
-                        break;
-                    }
-                    Err(e) => {
-                        let error = e.to_string();
-                        loggable_doc_errors += 1;
-                        first_loggable_error.get_or_insert_with(|| error.clone());
-                        doc_errors.push(DocumentError {
-                            index: i as u32,
-                            error,
-                        });
-                    }
-                }
-            }
-        }
-
-        let error_count = conversion_errors + doc_errors.len() as u32;
-        let loggable_error_count = conversion_errors + loggable_doc_errors;
-
-        // Fail loud: a failed batch must not hide at DEBUG (a wedged writer
-        // once rejected 100% of documents and it was only visible there).
-        // Duplicate primary keys are an expected idempotency conflict: return
-        // them to the caller, but never emit a server log for a duplicate-only
-        // batch or let one hide the first actionable error.
-        if loggable_error_count > 0 {
-            let sample = first_loggable_error
-                .as_deref()
-                .unwrap_or("document conversion failed");
-            if indexed_count == 0 {
-                log::error!(
-                    "Batch indexing failed completely: index={}, indexed=0, errors={} (first error: {})",
-                    req.index_name,
-                    loggable_error_count,
-                    sample
-                );
-            } else {
-                warn!(
-                    "Batch indexed with errors: index={}, indexed={}, errors={} (first error: {})",
-                    req.index_name, indexed_count, loggable_error_count, sample
-                );
-            }
-        } else if error_count == 0 {
-            debug!(
-                "Batch indexed documents: index={}, indexed={}, errors={}",
-                req.index_name, indexed_count, error_count
-            );
-        }
-
+        let documents = req.documents.into_iter().map(|doc| doc.fields).collect();
+        let (indexed_count, errors) =
+            add_documents(&req.index_name, index.schema_arc(), &writer, documents, 0).await?;
         Ok(Response::new(BatchIndexDocumentsResponse {
             indexed_count,
-            error_count,
-            errors: doc_errors,
+            error_count: errors.len() as u32,
+            errors,
         }))
     }
 
@@ -243,87 +179,50 @@ impl IndexService for IndexServiceImpl {
         &self,
         request: Request<tonic::Streaming<IndexDocumentRequest>>,
     ) -> Result<Response<IndexDocumentsResponse>, Status> {
-        let mut stream = request.into_inner();
-        let mut indexed_count = 0u32;
-        let mut all_errors = Vec::new();
-        let mut current_schema: Option<Arc<summa_core::Schema>> = None;
-        let mut current_writer: Option<
-            Arc<tokio::sync::RwLock<summa_core::IndexWriter<summa_core::MmapDirectory>>>,
-        > = None;
-        let mut current_index_name: Option<String> = None;
-
-        // Buffer messages and batch-convert off the async runtime to avoid
-        // blocking tokio threads with CPU-bound proto → Document conversion.
         const STREAM_BATCH_SIZE: usize = 512;
-        let mut batch: Vec<IndexDocumentRequest> = Vec::with_capacity(STREAM_BATCH_SIZE);
 
-        while let Some(req) = stream.message().await? {
-            let needs_switch = current_index_name.as_ref() != Some(&req.index_name);
-
-            // Flush current batch before switching indexes
-            if needs_switch && !batch.is_empty() {
-                let (count, errors, recycled) = Self::flush_stream_batch(
-                    batch,
-                    current_schema
-                        .as_ref()
-                        .ok_or_else(|| Status::internal("No schema for current index"))?,
-                    current_writer
-                        .as_ref()
-                        .ok_or_else(|| Status::internal("No writer for current index"))?,
+        let mut stream = request.into_inner();
+        let mut response = IndexDocumentsResponse::default();
+        let mut target: Option<StreamTarget> = None;
+        let mut batch = Vec::with_capacity(STREAM_BATCH_SIZE);
+        let mut batch_start = 0u32;
+        loop {
+            let request = stream.message().await?;
+            let same_index = match (&request, &target) {
+                (Some(request), Some(target)) => request.index_name == target.index_name,
+                _ => false,
+            };
+            if let Some(target) = &target
+                && !batch.is_empty()
+                && (!same_index || batch.len() == STREAM_BATCH_SIZE)
+            {
+                let documents = std::mem::take(&mut batch);
+                let next_start = batch_start + documents.len() as u32;
+                let (indexed, errors) = add_documents(
+                    &target.index_name,
+                    Arc::clone(&target.schema),
+                    &target.writer,
+                    documents,
+                    batch_start,
                 )
                 .await?;
-                indexed_count += count;
-                all_errors.extend(errors);
-                batch = recycled;
+                response.indexed_count += indexed;
+                response.errors.extend(errors);
+                batch_start = next_start;
             }
-
-            if needs_switch {
-                let index = self.registry.get_or_open_index(&req.index_name).await?;
-                let writer = self.registry.get_writer(&req.index_name).await?;
-                current_schema = Some(index.schema_arc());
-                current_writer = Some(writer);
-                current_index_name = Some(req.index_name.clone());
+            let Some(request) = request else {
+                return Ok(Response::new(response));
+            };
+            if !same_index {
+                let index = self.registry.get_or_open_index(&request.index_name).await?;
+                target = Some(StreamTarget {
+                    schema: index.schema_arc(),
+                    writer: self.registry.get_writer(&request.index_name).await?,
+                    index_name: request.index_name,
+                });
             }
-
-            batch.push(req);
-
-            if batch.len() >= STREAM_BATCH_SIZE {
-                let (count, errors, recycled) = Self::flush_stream_batch(
-                    batch,
-                    current_schema
-                        .as_ref()
-                        .ok_or_else(|| Status::internal("No schema for current index"))?,
-                    current_writer
-                        .as_ref()
-                        .ok_or_else(|| Status::internal("No writer for current index"))?,
-                )
-                .await?;
-                indexed_count += count;
-                all_errors.extend(errors);
-                batch = recycled;
-            }
+            batch.push(request.fields);
         }
-
-        // Flush remaining batch
-        if !batch.is_empty() {
-            let (count, errors, _recycled) = Self::flush_stream_batch(
-                batch,
-                current_schema
-                    .as_ref()
-                    .ok_or_else(|| Status::internal("No index selected"))?,
-                current_writer
-                    .as_ref()
-                    .ok_or_else(|| Status::internal("No writer selected"))?,
-            )
-            .await?;
-            indexed_count += count;
-            all_errors.extend(errors);
-        }
-
-        Ok(Response::new(IndexDocumentsResponse {
-            indexed_count,
-            errors: all_errors,
-        }))
     }
 
     async fn commit(

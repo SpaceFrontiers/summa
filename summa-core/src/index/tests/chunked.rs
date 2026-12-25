@@ -1300,7 +1300,7 @@ async fn chunked_term_and_phrase_honour_global_idf_and_average_length() {
     stats.set_avg_field_len(f.content, 40.0);
     stats.add_text_df(f.content, "alpha".into(), 10);
     stats.add_text_df(f.content, "beta".into(), 20);
-    let stats = Arc::new(stats.build(0));
+    let stats = Arc::new(stats.build());
     let options = ScorerOptions {
         global_stats: Some(stats.clone()),
         ..ScorerOptions::default()

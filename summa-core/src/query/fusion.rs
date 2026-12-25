@@ -21,8 +21,6 @@
 mod rrf_scores;
 pub use rrf_scores::*;
 
-use rustc_hash::FxHashMap;
-
 use super::vector::MultiValueCombiner;
 use super::{ScoredPosition, SearchResult, compare_search_results_desc};
 
@@ -71,76 +69,6 @@ pub(crate) fn rrf_contribution(k: f32, rank: usize) -> f32 {
     1.0 / (k + rank as f32)
 }
 
-/// Fuse multiple ranked result lists into a single top-`limit` list.
-///
-/// Each input list must be sorted by descending score (the order produced
-/// by `Searcher::search`). `weight` scales that list's contribution.
-/// Documents are keyed by `(segment_id, doc_id)`; a document absent from a
-/// list contributes nothing for that list. Positions from the first list
-/// containing the document are preserved.
-pub fn fuse_ranked_lists(
-    lists: Vec<(Vec<SearchResult>, f32)>,
-    method: FusionMethod,
-    limit: usize,
-) -> Vec<SearchResult> {
-    // Avoid reserving an attacker-controlled sum up front. The map can grow
-    // naturally if a trusted embedded caller intentionally fuses more.
-    const MAX_INITIAL_FUSION_CAPACITY: usize = 200_000;
-    let capacity = lists
-        .iter()
-        .map(|(list, _)| list.len())
-        .fold(0usize, usize::saturating_add)
-        .min(MAX_INITIAL_FUSION_CAPACITY);
-    let mut fused: FxHashMap<(u128, u32), SearchResult> =
-        FxHashMap::with_capacity_and_hasher(capacity, Default::default());
-
-    for (list, weight) in lists {
-        // Precompute min-max normalization bounds for score-based fusion
-        let (min_score, inv_range) = match method {
-            FusionMethod::NormalizedWeightedSum if !list.is_empty() => {
-                let mut min = f32::INFINITY;
-                let mut max = f32::NEG_INFINITY;
-                for r in &list {
-                    min = min.min(r.score);
-                    max = max.max(r.score);
-                }
-                let range = max - min;
-                (min, if range > 0.0 { 1.0 / range } else { 0.0 })
-            }
-            _ => (0.0, 0.0),
-        };
-
-        for (idx, result) in list.into_iter().enumerate() {
-            let contribution = match method {
-                FusionMethod::Rrf { k } => weight * rrf_contribution(k, idx + 1),
-                FusionMethod::NormalizedWeightedSum => {
-                    // Single-result lists normalize to 1.0 (inv_range == 0)
-                    if inv_range > 0.0 {
-                        weight * (result.score - min_score) * inv_range
-                    } else {
-                        weight
-                    }
-                }
-            };
-            fused
-                .entry((result.segment_id, result.doc_id))
-                .and_modify(|r| r.score += contribution)
-                .or_insert_with(|| SearchResult {
-                    score: contribution,
-                    ..result
-                });
-        }
-    }
-
-    let mut results: Vec<SearchResult> = fused.into_values().collect();
-    if results.len() > limit {
-        results.select_nth_unstable_by(limit, compare_search_results_desc);
-        results.truncate(limit);
-    }
-    results.sort_unstable_by(compare_search_results_desc);
-    results
-}
-
 type ChunkKey = (u128, u32, u32);
 
 /// Shared rank preparation for fusion and its optional response diagnostics.
@@ -181,7 +109,7 @@ fn ranked_chunks(list: &[SearchResult], chunks: &mut Vec<(ChunkKey, f32)>) {
 /// ranked *within each list by chunk score*, fused with `method` per chunk
 /// key, then combined into a document score with `combiner`.
 ///
-/// Compared to doc-level [`fuse_ranked_lists`]:
+/// Compared to fusing whole documents:
 /// - Cross-vertical corroboration on the **same chunk** compounds (both
 ///   contributions land on one key), while scattered hits on different
 ///   chunks do not inflate the doc under a `Max`-style combiner — an
@@ -193,21 +121,16 @@ fn ranked_chunks(list: &[SearchResult], chunks: &mut Vec<(ChunkKey, f32)>) {
 /// also safe now that it is a softmax-weighted maximum — at RRF's small
 /// score scale it degrades toward a mean rather than growing with chunk
 /// count — but `Max` states the intent directly.
-pub fn fuse_ranked_lists_chunked(
-    lists: Vec<(Vec<SearchResult>, f32)>,
+///
+/// Lists are borrowed so that diagnostics can reuse them. Ordinal expansion is
+/// bounded before the fusion entries are allocated.
+pub fn fuse_ranked_lists(
+    lists: &[(&[SearchResult], f32)],
     method: FusionMethod,
     combiner: MultiValueCombiner,
     limit: usize,
-) -> Vec<SearchResult> {
-    fuse_ranked_lists_chunked_impl(lists, method, combiner, limit)
-}
-
-fn fuse_ranked_lists_chunked_impl<L: AsRef<[SearchResult]>>(
-    lists: impl IntoIterator<Item = (L, f32)>,
-    method: FusionMethod,
-    combiner: MultiValueCombiner,
-    limit: usize,
-) -> Vec<SearchResult> {
+) -> Result<Vec<SearchResult>, String> {
+    validate_fusion_lists(lists, method, combiner)?;
     // Every (chunk key, list index, contribution) triple. Sorting this once
     // by (key, list index) replaces two hash maps (per-chunk fusion and
     // per-document grouping) with one sort plus two nested run-length
@@ -217,8 +140,8 @@ fn fuse_ranked_lists_chunked_impl<L: AsRef<[SearchResult]>>(
     // Reused scratch: this list's chunks as (key, chunk_score)
     let mut chunks: Vec<(ChunkKey, f32)> = Vec::new();
 
-    for (list_index, (list, weight)) in lists.into_iter().enumerate() {
-        ranked_chunks(list.as_ref(), &mut chunks);
+    for (list_index, &(list, weight)) in lists.iter().enumerate() {
+        ranked_chunks(list, &mut chunks);
         if chunks.is_empty() {
             continue;
         }
@@ -294,42 +217,7 @@ fn fuse_ranked_lists_chunked_impl<L: AsRef<[SearchResult]>>(
         results.truncate(limit);
     }
     results.sort_unstable_by(compare_search_results_desc);
-    results
-}
-
-/// Validated, bounded entry point for chunk-level fusion used by Searcher and
-/// the server. The legacy pure helper remains available for trusted embedded
-/// callers, while request-facing paths must account for ordinal expansion
-/// before allocating fusion maps.
-pub fn try_fuse_ranked_lists_chunked(
-    lists: Vec<(Vec<SearchResult>, f32)>,
-    method: FusionMethod,
-    combiner: MultiValueCombiner,
-    limit: usize,
-) -> Result<Vec<SearchResult>, String> {
-    let borrowed: Vec<_> = lists
-        .iter()
-        .map(|(list, weight)| (list.as_slice(), *weight))
-        .collect();
-    validate_fusion_lists(&borrowed, method, combiner)?;
-    Ok(fuse_ranked_lists_chunked(lists, method, combiner, limit))
-}
-
-/// Fuse borrowed nomination lists so diagnostics can reuse them without cloning
-/// documents or positions. Bounds and scoring match the owning entry point.
-pub fn try_fuse_ranked_lists_chunked_borrowed(
-    lists: &[(&[SearchResult], f32)],
-    method: FusionMethod,
-    combiner: MultiValueCombiner,
-    limit: usize,
-) -> Result<Vec<SearchResult>, String> {
-    validate_fusion_lists(lists, method, combiner)?;
-    Ok(fuse_ranked_lists_chunked_impl(
-        lists.iter().copied(),
-        method,
-        combiner,
-        limit,
-    ))
+    Ok(results)
 }
 
 fn validate_fusion_lists(
@@ -398,6 +286,15 @@ fn validate_fusion_lists(
 mod tests {
     use super::*;
 
+    fn fuse(
+        lists: Vec<(Vec<SearchResult>, f32)>,
+        method: FusionMethod,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>, String> {
+        let lists: Vec<_> = lists.iter().map(|(l, w)| (l.as_slice(), *w)).collect();
+        fuse_ranked_lists(&lists, method, MultiValueCombiner::Max, limit)
+    }
+
     fn result(doc_id: u32, score: f32) -> SearchResult {
         SearchResult {
             doc_id,
@@ -413,11 +310,12 @@ mod tests {
         let sparse = vec![result(1, 10.0), result(2, 5.0)];
         let dense = vec![result(3, 0.9), result(1, 0.8)];
 
-        let fused = fuse_ranked_lists(
+        let fused = fuse(
             vec![(sparse, 1.0), (dense, 1.0)],
             FusionMethod::Rrf { k: 60.0 },
             10,
-        );
+        )
+        .unwrap();
 
         assert_eq!(fused.len(), 3);
         // doc 1 is rank 1 + rank 2 → highest fused score
@@ -435,7 +333,7 @@ mod tests {
         let b = vec![result(2, 1.0)];
 
         // Same ranks, but list b weighted 2x → doc 2 wins
-        let fused = fuse_ranked_lists(vec![(a, 1.0), (b, 2.0)], FusionMethod::Rrf { k: 60.0 }, 10);
+        let fused = fuse(vec![(a, 1.0), (b, 2.0)], FusionMethod::Rrf { k: 60.0 }, 10).unwrap();
         assert_eq!(fused[0].doc_id, 2);
         assert!((fused[0].score - 2.0 / 61.0).abs() < 1e-6);
     }
@@ -446,11 +344,12 @@ mod tests {
         let sparse = vec![result(1, 20.0), result(2, 10.0), result(3, 0.0)];
         let dense = vec![result(2, 0.99), result(1, 0.55), result(3, 0.11)];
 
-        let fused = fuse_ranked_lists(
+        let fused = fuse(
             vec![(sparse, 0.5), (dense, 0.5)],
             FusionMethod::NormalizedWeightedSum,
             10,
-        );
+        )
+        .unwrap();
 
         assert_eq!(fused.len(), 3);
         // doc 1: 0.5*1.0 + 0.5*0.5 = 0.75; doc 2: 0.5*0.5 + 0.5*1.0 = 0.75;
@@ -465,7 +364,7 @@ mod tests {
     #[test]
     fn test_limit_truncation() {
         let list: Vec<SearchResult> = (0..100).map(|i| result(i, 100.0 - i as f32)).collect();
-        let fused = fuse_ranked_lists(vec![(list, 1.0)], FusionMethod::default(), 5);
+        let fused = fuse(vec![(list, 1.0)], FusionMethod::default(), 5).unwrap();
         assert_eq!(fused.len(), 5);
         assert_eq!(fused[0].doc_id, 0);
     }
@@ -494,12 +393,12 @@ mod tests {
             .positions
             .push((1, vec![ScoredPosition::new(0, 9.0)]));
         let unique = chunked(2, &[(0, 11.0)]);
-        let fused = fuse_ranked_lists_chunked(
+        let fused = fuse(
             vec![(vec![unique, duplicate], 1.0)],
             FusionMethod::Rrf { k: 60.0 },
-            MultiValueCombiner::Max,
             10,
-        );
+        )
+        .unwrap();
         assert_eq!(fused[0].doc_id, 2);
         assert_eq!(fused[1].score, 1.0 / 62.0);
     }
@@ -528,12 +427,12 @@ mod tests {
             chunked(9, &[(5, 0.27)]),
         ];
 
-        let fused = fuse_ranked_lists_chunked(
+        let fused = fuse(
             vec![(sparse, 1.0), (dense, 1.0)],
             FusionMethod::Rrf { k: 60.0 },
-            MultiValueCombiner::Max,
             10,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             fused[0].doc_id, 1,
@@ -550,12 +449,12 @@ mod tests {
         let sparse = vec![chunked(1, &[(3, 9.0)]), chunked(2, &[(0, 8.0)])];
         let dense = vec![chunked(1, &[(3, 0.9)]), chunked(2, &[(7, 0.8)])];
 
-        let fused = fuse_ranked_lists_chunked(
+        let fused = fuse(
             vec![(sparse, 1.0), (dense, 1.0)],
             FusionMethod::Rrf { k: 60.0 },
-            MultiValueCombiner::Max,
             10,
-        );
+        )
+        .unwrap();
 
         assert_eq!(fused[0].doc_id, 1);
         // Doc 1's fused chunk 3 = 1/61 + 1/61; doc 2's best chunk = 1/62
@@ -576,12 +475,12 @@ mod tests {
         let text = vec![result(1, 3.0), result(2, 2.0)]; // no positions
         let dense = vec![chunked(1, &[(0, 0.9)])];
 
-        let fused = fuse_ranked_lists_chunked(
+        let fused = fuse(
             vec![(text, 1.0), (dense, 1.0)],
             FusionMethod::Rrf { k: 60.0 },
-            MultiValueCombiner::Max,
             10,
-        );
+        )
+        .unwrap();
 
         assert_eq!(fused[0].doc_id, 1);
         assert!((fused[0].score - 2.0 / 61.0).abs() < 1e-6);
@@ -591,19 +490,17 @@ mod tests {
     #[test]
     fn test_validated_chunked_fusion_rejects_invalid_parameters() {
         assert!(
-            try_fuse_ranked_lists_chunked(
+            fuse(
                 vec![(vec![result(1, 1.0)], -1.0)],
                 FusionMethod::default(),
-                MultiValueCombiner::Max,
                 10,
             )
             .is_err()
         );
         assert!(
-            try_fuse_ranked_lists_chunked(
+            fuse(
                 vec![(vec![result(1, 1.0)], 1.0)],
                 FusionMethod::Rrf { k: f32::NAN },
-                MultiValueCombiner::Max,
                 10,
             )
             .is_err()
@@ -665,12 +562,7 @@ mod tests {
             }
         }
 
-        let fused = fuse_ranked_lists_chunked(
-            lists,
-            FusionMethod::Rrf { k: 60.0 },
-            MultiValueCombiner::Max,
-            100,
-        );
+        let fused = fuse(lists, FusionMethod::Rrf { k: 60.0 }, 100).unwrap();
         let mut seen = 0;
         for result in &fused {
             let (_, positions) = &result.positions[0];
@@ -713,11 +605,12 @@ mod tests {
         let mut b = result(1, 1.0);
         b.segment_id = 2;
 
-        let fused = fuse_ranked_lists(
+        let fused = fuse(
             vec![(vec![a], 1.0), (vec![b], 1.0)],
             FusionMethod::default(),
             10,
-        );
+        )
+        .unwrap();
         assert_eq!(fused.len(), 2);
     }
 }

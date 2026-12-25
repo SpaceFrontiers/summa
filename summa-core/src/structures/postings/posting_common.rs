@@ -131,24 +131,6 @@ impl SkipList {
         }
         Ok(Self { entries })
     }
-
-    /// Convert from tuple format (for compatibility)
-    pub fn from_tuples(tuples: &[(DocId, DocId, u32)]) -> Self {
-        Self {
-            entries: tuples
-                .iter()
-                .map(|(first, last, offset)| SkipEntry::new(*first, *last, *offset))
-                .collect(),
-        }
-    }
-
-    /// Convert to tuple format (for compatibility)
-    pub fn to_tuples(&self) -> Vec<(DocId, DocId, u32)> {
-        self.entries
-            .iter()
-            .map(|e| (e.first_doc, e.last_doc, e.offset))
-            .collect()
-    }
 }
 
 /// Write a block of delta-encoded doc_ids

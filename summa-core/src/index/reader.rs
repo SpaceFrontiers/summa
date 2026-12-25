@@ -60,37 +60,6 @@ pub struct IndexReader<D: DirectoryWriter + 'static> {
 }
 
 impl<D: DirectoryWriter + 'static> IndexReader<D> {
-    /// Create a new IndexReader from a segment manager
-    ///
-    /// Centroids are loaded dynamically from metadata on each reload,
-    /// so the reader always picks up centroids trained after Index::create().
-    pub async fn from_segment_manager(
-        schema: Arc<Schema>,
-        segment_manager: Arc<crate::merge::SegmentManager<D>>,
-        term_cache_blocks: usize,
-        reload_interval_ms: u64,
-    ) -> Result<Self> {
-        const STANDALONE_STORE_CACHE_BYTES: usize = 32 * 1024 * 1024;
-        super::validate_term_cache_blocks(term_cache_blocks)?;
-        let resources = SearcherResources::new(
-            crate::segment::TermCachePolicy::PerSegment {
-                blocks: term_cache_blocks,
-                budget_bytes: None,
-            },
-            STANDALONE_STORE_CACHE_BYTES,
-            crate::default_search_threads(),
-            4,
-        )?;
-        Self::from_segment_manager_with_resources(
-            schema,
-            segment_manager,
-            reload_interval_ms,
-            resources,
-            true,
-        )
-        .await
-    }
-
     /// Internal constructor used by `Index` to preserve its configured cache
     /// and search CPU policy across reader reloads.
     pub(crate) async fn from_segment_manager_with_resources(

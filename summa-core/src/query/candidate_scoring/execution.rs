@@ -458,7 +458,7 @@ impl<D: Directory + 'static> Searcher<D> {
         let mut builder = GlobalStatsBuilder::new();
         let mut fields = BTreeSet::new();
         for reader in self.segment_readers() {
-            builder.add_segment(reader);
+            builder.total_docs += u64::from(reader.num_docs());
         }
         for (field, term) in terms {
             if fields.insert(field.0) {
@@ -481,7 +481,7 @@ impl<D: Directory + 'static> Searcher<D> {
                 );
             }
         }
-        Ok(Arc::new(builder.build(0)))
+        Ok(Arc::new(builder.build()))
     }
 
     /// Score all requested documents against every named branch, including
@@ -1017,7 +1017,7 @@ mod tests {
         let index = Index::open(directory, config).await.unwrap();
         let searcher = index.reader().await.unwrap().searcher().await.unwrap();
         let reader = &searcher.segment_readers()[0];
-        let stats = Arc::new(GlobalStatsBuilder::new().build(0));
+        let stats = Arc::new(GlobalStatsBuilder::new().build());
         for field in fields {
             let query = SparseVectorQuery::new(field, vec![(0, 1.0)])
                 .candidate_query()

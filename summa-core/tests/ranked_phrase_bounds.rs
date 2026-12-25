@@ -61,7 +61,7 @@ async fn ranked_phrases_preserve_exhaustive_scores_counts_offsets_and_chunk_ordi
             stats.set_avg_field_len(field, 175.0);
             stats.add_text_df(field, "alpha".into(), 9000);
             stats.add_text_df(field, "beta".into(), 103);
-            let global = Arc::new(stats.build(0));
+            let global = Arc::new(stats.build());
             for query in [
                 PhraseQuery::text(field, "alpha beta"),
                 PhraseQuery::text(field, "alpha beta").with_slop(1),

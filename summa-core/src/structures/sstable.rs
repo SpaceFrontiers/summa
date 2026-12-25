@@ -12,11 +12,9 @@
 //! 2. **Bitpacked Block Addresses**: Offsets and lengths stored with delta encoding
 //!    - Minimal memory footprint for block metadata
 //!
-//! 3. **Dictionary Compression**: Zstd dictionary for 15-30% better compression
+//! 3. **Configurable Compression Level**: Levels 1-22 for space/speed tradeoff
 //!
-//! 4. **Configurable Compression Level**: Levels 1-22 for space/speed tradeoff
-//!
-//! 5. **Bloom Filter**: Fast negative lookups to skip unnecessary I/O
+//! 4. **Bloom Filter**: Fast negative lookups to skip unnecessary I/O
 
 mod decoded_block;
 mod routing;
@@ -98,9 +96,6 @@ impl TryFrom<usize> for SSTableBlockSize {
         Ok(Self(bytes))
     }
 }
-
-/// Default dictionary size (64KB)
-pub const DEFAULT_DICT_SIZE: usize = 64 * 1024;
 
 /// Bloom filter bits per key (10 bits ≈ 1% false positive rate)
 pub const BLOOM_BITS_PER_KEY: usize = 10;
@@ -1035,10 +1030,6 @@ pub struct SSTableWriterConfig {
     pub block_size: SSTableBlockSize,
     /// Compression level (1-22, higher = better compression but slower)
     pub compression_level: CompressionLevel,
-    /// Whether to train and use a dictionary for compression
-    pub use_dictionary: bool,
-    /// Dictionary size in bytes (default 64KB)
-    pub dict_size: usize,
     /// Whether to build a bloom filter
     pub use_bloom_filter: bool,
     /// Bloom filter bits per key (default 10 = ~1% false positive rate)
@@ -1077,8 +1068,6 @@ impl SSTableWriterConfig {
             IndexOptimization::Adaptive => Self {
                 block_size: SSTableBlockSize::default(),
                 compression_level: CompressionLevel::BETTER, // Level 9
-                use_dictionary: false,
-                dict_size: DEFAULT_DICT_SIZE,
                 use_bloom_filter: true, // Bloom is cheap (~1.25 B/key) and avoids needless block reads
                 bloom_bits_per_key: BLOOM_BITS_PER_KEY,
                 bloom_sizing: BloomSizing::Exact,
@@ -1086,8 +1075,6 @@ impl SSTableWriterConfig {
             IndexOptimization::SizeOptimized => Self {
                 block_size: SSTableBlockSize::default(),
                 compression_level: CompressionLevel::MAX, // Level 22
-                use_dictionary: true,
-                dict_size: DEFAULT_DICT_SIZE,
                 use_bloom_filter: true,
                 bloom_bits_per_key: BLOOM_BITS_PER_KEY,
                 bloom_sizing: BloomSizing::Exact,
@@ -1095,9 +1082,7 @@ impl SSTableWriterConfig {
             IndexOptimization::PerformanceOptimized => Self {
                 block_size: SSTableBlockSize::default(),
                 compression_level: CompressionLevel::FAST, // Level 1
-                use_dictionary: false,
-                dict_size: DEFAULT_DICT_SIZE,
-                use_bloom_filter: true, // Bloom helps skip blocks fast
+                use_bloom_filter: true,                    // Bloom helps skip blocks fast
                 bloom_bits_per_key: BLOOM_BITS_PER_KEY,
                 bloom_sizing: BloomSizing::Exact,
             },
@@ -1116,7 +1101,6 @@ impl SSTableWriterConfig {
 }
 
 /// SSTable writer with optimizations:
-/// - Dictionary compression for blocks (if dictionary provided)
 /// - Configurable compression level
 /// - Block index prefix compression
 /// - Bloom filter for fast negative lookups
@@ -1129,8 +1113,6 @@ pub struct SSTableWriter<W: Write, V: SSTableValue> {
     num_entries: u64,
     block_first_key: Option<Vec<u8>>,
     config: SSTableWriterConfig,
-    /// Pre-trained dictionary for compression (optional)
-    dictionary: Option<CompressionDict>,
     bloom: BloomBuild,
     /// Byte offsets (within the uncompressed block) of the current block's
     /// restart entries.
@@ -1265,23 +1247,10 @@ impl<W: Write, V: SSTableValue> SSTableWriter<W, V> {
             block_first_key: None,
             bloom: BloomBuild::new(&config),
             config,
-            dictionary: None,
             block_restarts: Vec::new(),
             block_entry_count: 0,
             failed: false,
             _phantom: std::marker::PhantomData,
-        }
-    }
-
-    /// Create a new SSTable writer with a pre-trained dictionary
-    pub fn with_dictionary(
-        writer: W,
-        config: SSTableWriterConfig,
-        dictionary: CompressionDict,
-    ) -> Self {
-        Self {
-            dictionary: Some(dictionary),
-            ..Self::with_config(writer, config)
         }
     }
 
@@ -1374,16 +1343,8 @@ impl<W: Write, V: SSTableValue> SSTableWriter<W, V> {
         self.block_restarts.clear();
         self.block_entry_count = 0;
 
-        // Compress block with dictionary if available
-        let compressed = if let Some(ref dict) = self.dictionary {
-            crate::compression::compress_with_dict(
-                &self.block_buffer,
-                self.config.compression_level,
-                dict,
-            )?
-        } else {
-            crate::compression::compress(&self.block_buffer, self.config.compression_level)?
-        };
+        let compressed =
+            crate::compression::compress(&self.block_buffer, self.config.compression_level)?;
 
         if let Some(first_key) = self.block_first_key.take() {
             self.index.push(BlockIndexEntry {
@@ -1470,24 +1431,11 @@ impl<W: Write, V: SSTableValue> SSTableWriter<W, V> {
             (bloom_offset, SSTABLE_MAGIC)
         };
 
-        // Write dictionary if present
-        let dict_offset = if let Some(ref dict) = self.dictionary {
-            let dict_bytes = dict.as_bytes();
-            let offset = self.current_offset;
-            self.writer
-                .write_u32::<LittleEndian>(dict_bytes.len() as u32)?;
-            self.writer.write_all(dict_bytes)?;
-            self.current_offset += 4 + dict_bytes.len() as u64;
-            offset
-        } else {
-            0
-        };
-
         // Write extended footer
         self.writer.write_u64::<LittleEndian>(data_end_offset)?;
         self.writer.write_u64::<LittleEndian>(self.num_entries)?;
         self.writer.write_u64::<LittleEndian>(directory_offset)?; // STB5 Bloom start or STB6 root
-        self.writer.write_u64::<LittleEndian>(dict_offset)?; // 0 if no dict
+        self.writer.write_u64::<LittleEndian>(0)?; // no compression dictionary
         self.writer
             .write_u8(self.config.compression_level.0 as u8)?;
         self.writer.write_u32::<LittleEndian>(magic)?;
@@ -2512,22 +2460,6 @@ impl<V: SSTableValue> AsyncSSTableReader<V> {
         Ok(None)
     }
 
-    /// Prefetch blocks for a key range
-    pub async fn prefetch_range(&self, start_key: &[u8], end_key: &[u8]) -> io::Result<()> {
-        let start_block = self.block_index.locate(start_key).await?.unwrap_or(0);
-        let end_block = self
-            .block_index
-            .locate(end_key)
-            .await?
-            .unwrap_or(self.block_index.len().saturating_sub(1));
-
-        for block_idx in start_block..=end_block.min(self.block_index.len().saturating_sub(1)) {
-            let _ = self.load_block(block_idx).await?;
-        }
-
-        Ok(())
-    }
-
     /// Iterate over all entries (loads blocks as needed)
     pub fn iter(&self) -> AsyncSSTableIterator<'_, V> {
         AsyncSSTableIterator::new(self)
@@ -3353,25 +3285,21 @@ mod tests {
         let config = SSTableWriterConfig::default();
         assert_eq!(config.compression_level.0, 9); // BETTER
         assert!(config.use_bloom_filter); // Bloom always on — cheap and fast
-        assert!(!config.use_dictionary);
 
         // Adaptive
         let adaptive = SSTableWriterConfig::from_optimization(IndexOptimization::Adaptive);
         assert_eq!(adaptive.compression_level.0, 9);
         assert!(adaptive.use_bloom_filter);
-        assert!(!adaptive.use_dictionary);
 
         // SizeOptimized
         let size = SSTableWriterConfig::from_optimization(IndexOptimization::SizeOptimized);
         assert_eq!(size.compression_level.0, 22); // MAX
         assert!(size.use_bloom_filter);
-        assert!(size.use_dictionary);
 
         // PerformanceOptimized
         let perf = SSTableWriterConfig::from_optimization(IndexOptimization::PerformanceOptimized);
         assert_eq!(perf.compression_level.0, 1); // FAST
         assert!(perf.use_bloom_filter); // Bloom helps skip blocks fast
-        assert!(!perf.use_dictionary);
 
         // Aliases
         let fast = SSTableWriterConfig::fast();

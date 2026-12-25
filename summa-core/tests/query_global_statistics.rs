@@ -40,7 +40,7 @@ async fn explicit_boolean_statistics_reach_fallback_children_and_preserve_nested
         s.add_text_df(field, "alpha".into(), alpha);
         s.add_text_df(field, "beta".into(), beta);
         s.add_text_df(field, "gamma".into(), 1200);
-        Arc::new(s.build(0))
+        Arc::new(s.build())
     };
     let outer = stats(175.0, 9000, 103);
     let inner = stats(3.0, 500, 7000);

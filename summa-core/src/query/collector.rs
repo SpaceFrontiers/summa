@@ -681,18 +681,6 @@ pub async fn search_segment_with_count(
     Ok(collector.into_results_with_count())
 }
 
-/// Execute a search query on a single segment with positions and return (results, total_seen)
-pub async fn search_segment_with_positions_and_count(
-    reader: &SegmentReader,
-    query: &dyn Query,
-    limit: usize,
-) -> Result<(Vec<SearchResult>, u32)> {
-    let segment_limit = limit.min(reader.num_docs() as usize);
-    let mut collector = TopKCollector::with_positions(segment_limit);
-    collect_segment_with_limit(reader, query, &mut collector, segment_limit).await?;
-    Ok(collector.into_results_with_count())
-}
-
 /// Return positions for the next collector that can retain them. All but the
 /// final consumer receive a clone; the final consumer takes the original
 /// allocation. Tuple collectors use this to avoid a deep clone when only one
@@ -1373,19 +1361,6 @@ pub fn search_segment_with_count_sync(
     Ok(collector.into_results_with_count())
 }
 
-/// Synchronous segment search with positions — returns (results, total_seen).
-#[cfg(feature = "sync")]
-pub fn search_segment_with_positions_and_count_sync(
-    reader: &SegmentReader,
-    query: &dyn Query,
-    limit: usize,
-) -> Result<(Vec<SearchResult>, u32)> {
-    let segment_limit = limit.min(reader.num_docs() as usize);
-    let mut collector = TopKCollector::with_positions(segment_limit);
-    collect_segment_with_limit_sync(reader, query, &mut collector, segment_limit)?;
-    Ok(collector.into_results_with_count())
-}
-
 /// Synchronous collect with limit — uses `scorer_sync`.
 #[cfg(feature = "sync")]
 pub fn collect_segment_with_limit_sync<C: Collector>(
@@ -1425,36 +1400,6 @@ pub fn collect_segment_with_limit_seeded_sync<C: Collector>(
     let mut scorer = super::text_mapping::filtered(scorer, reader.alive_docs(), map);
     drive_collected(scorer.as_mut(), collector, map, None);
     reader.check_posting_integrity()
-}
-
-/// Per-segment search seeded with a cross-segment top-k floor (sync).
-///
-/// Behaves like `search_segment_with_count_sync` / its positions variant, but
-/// threads `initial_threshold` into the scorer so exact MaxScore/BMP paths
-/// prune from the running global k-th score. Used by the multi-segment
-/// searcher to propagate the threshold across segments.
-#[cfg(feature = "sync")]
-pub fn search_segment_seeded_sync(
-    reader: &SegmentReader,
-    query: &dyn Query,
-    limit: usize,
-    collect_positions: bool,
-    initial_threshold: f32,
-) -> Result<(Vec<SearchResult>, u32)> {
-    let segment_limit = limit.min(reader.num_docs() as usize);
-    let mut collector = if collect_positions {
-        TopKCollector::with_positions(segment_limit)
-    } else {
-        TopKCollector::new(segment_limit)
-    };
-    collect_segment_with_limit_seeded_sync(
-        reader,
-        query,
-        &mut collector,
-        segment_limit,
-        initial_threshold,
-    )?;
-    Ok(collector.into_results_with_count())
 }
 
 /// Per-segment search with a live cross-segment top-k floor (sync).
@@ -1676,31 +1621,6 @@ fn drive_ranked_candidates(
             map.is_some(),
         );
     }
-}
-
-/// Per-segment search seeded with a cross-segment top-k floor (async).
-pub async fn search_segment_seeded(
-    reader: &SegmentReader,
-    query: &dyn Query,
-    limit: usize,
-    collect_positions: bool,
-    initial_threshold: f32,
-) -> Result<(Vec<SearchResult>, u32)> {
-    let segment_limit = limit.min(reader.num_docs() as usize);
-    let mut collector = if collect_positions {
-        TopKCollector::with_positions(segment_limit)
-    } else {
-        TopKCollector::new(segment_limit)
-    };
-    collect_segment_with_limit_seeded(
-        reader,
-        query,
-        &mut collector,
-        segment_limit,
-        initial_threshold,
-    )
-    .await?;
-    Ok(collector.into_results_with_count())
 }
 
 /// Per-segment search with a live cross-segment top-k floor (async).

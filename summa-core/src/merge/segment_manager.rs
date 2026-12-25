@@ -3889,16 +3889,6 @@ impl<D: DirectoryWriter + 'static> SegmentManager<D> {
         }
     }
 
-    /// Apply bounded maintenance to all segments: opted-in text/BMP BP, Seismic
-    /// nomination consolidation, and binary ANN run coalescing.
-    /// Fields without maintenance work are copied unchanged.
-    ///
-    /// Uses active-operation ownership to prevent concurrent work on the same segment.
-    pub async fn reorder_segments(self: &Arc<Self>) -> Result<()> {
-        self.reorder_segments_with_snapshot_refresh(|| std::future::ready(Ok(())))
-            .await
-    }
-
     /// Reorder all segments while advancing long-lived snapshots after the
     /// background-merge drain and every durable replacement.
     pub(crate) async fn reorder_segments_with_snapshot_refresh<F, Fut>(
@@ -3956,18 +3946,6 @@ impl<D: DirectoryWriter + 'static> SegmentManager<D> {
         Ok(())
     }
 
-    /// Get segment IDs that have not been reordered yet.
-    ///
-    /// Excludes segments currently involved in a merge or reorder operation
-    /// to avoid wasted work (the optimizer would skip them anyway).
-    pub async fn unreordered_segment_ids(&self) -> Vec<String> {
-        self.unreordered_segments()
-            .await
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect()
-    }
-
     /// Initial maintenance candidates from persisted layout debt and opted-in
     /// text/BMP BP, with document counts for budget selection. No payload scan.
     pub async fn unreordered_segments(&self) -> Vec<(String, u32)> {
@@ -3989,18 +3967,6 @@ impl<D: DirectoryWriter + 'static> SegmentManager<D> {
                     && !paused.contains(*id)
             })
             .map(|(id, info)| (id.clone(), info.num_docs))
-            .collect()
-    }
-
-    /// Segments with incomplete text/BMP BP or Seismic nomination consolidation.
-    /// Follow-up work shares the optimizer's cooldown. Productive Seismic passes
-    /// remain eligible until debt is zero; only consecutive stalled passes count
-    /// toward its bound. BMP keeps its existing total-pass lineage bound.
-    pub async fn unconverged_segments(&self) -> Vec<(String, u32)> {
-        self.unconverged_segments_below(u32::MAX)
-            .await
-            .into_iter()
-            .map(|(id, docs, _)| (id, docs))
             .collect()
     }
 

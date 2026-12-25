@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::DocId;
 use crate::directories::{FileHandle, OwnedBytes};
-use crate::structures::{BlockSparsePostingList, SparseBlock, SparseSkipEntry};
+use crate::structures::{SparseBlock, SparseSkipEntry};
 
 /// Production ANN payloads for float and packed-binary ANN indexes.
 ///
@@ -383,49 +383,6 @@ impl SparseIndex {
         })
     }
 
-    /// Get posting list for a dimension (loads all blocks via mmap)
-    pub async fn get_posting(
-        &self,
-        dim_id: u32,
-    ) -> crate::Result<Option<Arc<BlockSparsePostingList>>> {
-        let idx = match self.dims.find(dim_id) {
-            Some(i) => i,
-            None => return Ok(None),
-        };
-
-        let count = self.dims.skip_counts[idx] as usize;
-        let mut blocks = Vec::with_capacity(count);
-        for i in 0..count {
-            blocks.push(self.load_block_at(idx, i).await?);
-        }
-
-        Ok(Some(Arc::new(BlockSparsePostingList {
-            doc_count: self.dims.doc_counts[idx],
-            blocks,
-        })))
-    }
-
-    /// Get skip list for a dimension (for block-max iteration without loading blocks).
-    /// Returns owned Vec since entries are parsed from zero-copy mmap bytes.
-    pub fn get_skip_list(&self, dim_id: u32) -> Option<(Vec<SparseSkipEntry>, f32)> {
-        let idx = self.dims.find(dim_id)?;
-        Some((self.dim_skip_entries_vec(idx), self.dims.max_weights[idx]))
-    }
-
-    /// Get skip range for a dimension — zero-alloc alternative to `get_skip_list`.
-    ///
-    /// Returns `(skip_start, skip_count, max_weight)` where `skip_start` is the
-    /// index into the skip section. Access individual entries via `read_skip_entry(skip_start + i)`.
-    #[inline]
-    pub fn get_skip_range(&self, dim_id: u32) -> Option<(usize, usize, f32)> {
-        let idx = self.dims.find(dim_id)?;
-        Some((
-            self.dims.skip_starts[idx] as usize,
-            self.dims.skip_counts[idx] as usize,
-            self.dims.max_weights[idx],
-        ))
-    }
-
     /// Like `get_skip_range` but also returns `block_data_offset` for use with
     /// `load_block_direct`. Avoids needing a second dim_id lookup later.
     ///
@@ -439,77 +396,6 @@ impl SparseIndex {
             self.dims.max_weights[idx],
             self.dims.block_offsets[idx],
         ))
-    }
-
-    /// Load a contiguous range of blocks for a dimension in a single mmap read.
-    ///
-    /// Returns individual `SparseBlock`s parsed from the coalesced byte range.
-    /// This reduces mmap syscalls when processing superblocks (up to 8 blocks).
-    pub async fn get_blocks_range(
-        &self,
-        dim_id: u32,
-        block_start: usize,
-        block_count: usize,
-    ) -> crate::Result<Vec<SparseBlock>> {
-        let idx = match self.dims.find(dim_id) {
-            Some(i) => i,
-            None => return Ok(Vec::new()),
-        };
-        let skip_start = self.dims.skip_starts[idx] as usize;
-        let total_blocks = self.dims.skip_counts[idx] as usize;
-        if block_start >= total_blocks || block_count == 0 {
-            return Ok(Vec::new());
-        }
-        let end = block_start.saturating_add(block_count).min(total_blocks);
-        let base = self.dims.block_offsets[idx];
-
-        // Compute the byte range covering all blocks [block_start..end)
-        let first_entry = self.read_skip_entry(skip_start + block_start);
-        let last_entry = self.read_skip_entry(skip_start + end - 1);
-        let first_range = checked_sparse_block_range(base, first_entry, self.handle.len())?;
-        let last_range = checked_sparse_block_range(base, last_entry, self.handle.len())?;
-        if last_range.end < first_range.start {
-            return Err(crate::Error::Corruption(
-                "sparse block offsets are not monotonic".into(),
-            ));
-        }
-
-        // Single coalesced mmap read
-        let range_data = self
-            .payload_handle()
-            .read_bytes_range(first_range.start..last_range.end)
-            .await
-            .map_err(crate::Error::Io)?;
-
-        // Slice into individual blocks
-        let mut blocks = Vec::with_capacity(end - block_start);
-        for bi in block_start..end {
-            let entry = self.read_skip_entry(skip_start + bi);
-            let rel_offset = entry
-                .offset
-                .checked_sub(first_entry.offset)
-                .ok_or_else(|| {
-                    crate::Error::Corruption("sparse block offsets are not monotonic".into())
-                })?;
-            let rel_start = usize::try_from(rel_offset).map_err(|_| {
-                crate::Error::Corruption("sparse relative block offset exceeds usize".into())
-            })?;
-            let rel_end = rel_start
-                .checked_add(entry.length as usize)
-                .filter(|&end| end <= range_data.len())
-                .ok_or_else(|| {
-                    crate::Error::Corruption("sparse block exceeds coalesced range".into())
-                })?;
-            let block_bytes = range_data.slice(rel_start..rel_end);
-            blocks.push(SparseBlock::from_owned_bytes(block_bytes).map_err(|e| {
-                crate::Error::Corruption(format!(
-                    "dim_id={} block={}/{} skip_entry(offset={},length={}) base={}: {e}",
-                    dim_id, bi, total_blocks, entry.offset, entry.length, base
-                ))
-            })?);
-        }
-
-        Ok(blocks)
     }
 
     /// Load specific block for a dimension
@@ -659,73 +545,6 @@ impl SparseIndex {
                 skip_start, block_idx, entry.offset, entry.length, base
             ))
         })?))
-    }
-
-    /// Synchronous contiguous range block load.
-    ///
-    /// Only works when the handle is Inline (mmap/RAM). Single zero-copy slice
-    /// into the mmap, then split into individual blocks.
-    pub fn get_blocks_range_sync(
-        &self,
-        dim_id: u32,
-        block_start: usize,
-        block_count: usize,
-    ) -> crate::Result<Vec<SparseBlock>> {
-        let idx = match self.dims.find(dim_id) {
-            Some(i) => i,
-            None => return Ok(Vec::new()),
-        };
-        let skip_start = self.dims.skip_starts[idx] as usize;
-        let total_blocks = self.dims.skip_counts[idx] as usize;
-        if block_start >= total_blocks || block_count == 0 {
-            return Ok(Vec::new());
-        }
-        let end = block_start.saturating_add(block_count).min(total_blocks);
-        let base = self.dims.block_offsets[idx];
-
-        let first_entry = self.read_skip_entry(skip_start + block_start);
-        let last_entry = self.read_skip_entry(skip_start + end - 1);
-        let first_range = checked_sparse_block_range(base, first_entry, self.handle.len())?;
-        let last_range = checked_sparse_block_range(base, last_entry, self.handle.len())?;
-        if last_range.end < first_range.start {
-            return Err(crate::Error::Corruption(
-                "sparse block offsets are not monotonic".into(),
-            ));
-        }
-
-        let range_data = self
-            .handle
-            .read_bytes_range_sync(first_range.start..last_range.end)
-            .map_err(crate::Error::Io)?;
-
-        let mut blocks = Vec::with_capacity(end - block_start);
-        for bi in block_start..end {
-            let entry = self.read_skip_entry(skip_start + bi);
-            let rel_offset = entry
-                .offset
-                .checked_sub(first_entry.offset)
-                .ok_or_else(|| {
-                    crate::Error::Corruption("sparse block offsets are not monotonic".into())
-                })?;
-            let rel_start = usize::try_from(rel_offset).map_err(|_| {
-                crate::Error::Corruption("sparse relative block offset exceeds usize".into())
-            })?;
-            let rel_end = rel_start
-                .checked_add(entry.length as usize)
-                .filter(|&end| end <= range_data.len())
-                .ok_or_else(|| {
-                    crate::Error::Corruption("sparse block exceeds coalesced range".into())
-                })?;
-            let block_bytes = range_data.slice(rel_start..rel_end);
-            blocks.push(SparseBlock::from_owned_bytes(block_bytes).map_err(|e| {
-                crate::Error::Corruption(format!(
-                    "sync dim_id={} block={}/{} skip_entry(offset={},length={}) base={}: {e}",
-                    dim_id, bi, total_blocks, entry.offset, entry.length, base
-                ))
-            })?);
-        }
-
-        Ok(blocks)
     }
 
     /// Get merge-level info for a dimension: skip entries, doc_count, global_max_weight,

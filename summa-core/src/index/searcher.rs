@@ -119,8 +119,6 @@ pub struct Searcher<D: Directory + 'static> {
     default_fields: Vec<crate::Field>,
     /// Tokenizers
     tokenizers: Arc<crate::tokenizer::TokenizerRegistry>,
-    /// One immutable generation of all index-global ANN artifacts.
-    trained_vectors: Arc<TrainedVectorStructures>,
     /// Lazy global statistics for cross-segment IDF computation
     global_stats: Arc<LazyGlobalStats>,
     /// O(1) segment lookup by segment_id
@@ -223,7 +221,6 @@ impl<D: Directory + 'static> Searcher<D> {
             schema,
             default_fields,
             tokenizers: Arc::new(crate::tokenizer::TokenizerRegistry::default()),
-            trained_vectors,
             global_stats,
             segment_map,
             total_docs,
@@ -270,7 +267,6 @@ impl<D: Directory + 'static> Searcher<D> {
             schema,
             default_fields,
             tokenizers: Arc::new(crate::tokenizer::TokenizerRegistry::default()),
-            trained_vectors,
             global_stats,
             segment_map,
             total_docs,
@@ -363,7 +359,6 @@ impl<D: Directory + 'static> Searcher<D> {
             schema,
             default_fields,
             tokenizers: Arc::new(crate::tokenizer::TokenizerRegistry::default()),
-            trained_vectors,
             global_stats,
             segment_map,
             total_docs,
@@ -722,17 +717,6 @@ impl<D: Directory + 'static> Searcher<D> {
         &self.tokenizers
     }
 
-    /// Get trained centroids
-    pub fn trained_centroids(&self) -> &FxHashMap<u32, Arc<crate::structures::CoarseCentroids>> {
-        &self.trained_vectors.centroids
-    }
-
-    pub fn trained_binary_quantizers(
-        &self,
-    ) -> &FxHashMap<u32, Arc<crate::structures::BinaryCoarseQuantizer>> {
-        &self.trained_vectors.binary_quantizers
-    }
-
     /// Get lazy global statistics for cross-segment IDF computation
     pub fn global_stats(&self) -> &Arc<LazyGlobalStats> {
         &self.global_stats
@@ -965,18 +949,6 @@ impl<D: Directory + 'static> Searcher<D> {
         deadline: Option<std::time::Instant>,
     ) -> Result<(Vec<crate::query::SearchResult>, u32, bool)> {
         self.search_internal_budgeted(query, limit, 0, true, deadline, None)
-            .await
-    }
-
-    /// `search_with_count` under a wall-clock budget; see
-    /// [`Self::search_with_positions_budgeted`].
-    pub async fn search_with_count_budgeted(
-        &self,
-        query: &dyn crate::query::Query,
-        limit: usize,
-        deadline: Option<std::time::Instant>,
-    ) -> Result<(Vec<crate::query::SearchResult>, u32, bool)> {
-        self.search_internal_budgeted(query, limit, 0, false, deadline, None)
             .await
     }
 
@@ -1790,10 +1762,8 @@ impl<D: Directory + 'static> Searcher<D> {
         combiner: crate::query::MultiValueCombiner,
         limit: usize,
     ) -> Result<Vec<crate::query::SearchResult>> {
-        self.install_search_cpu(|| {
-            crate::query::try_fuse_ranked_lists_chunked_borrowed(lists, method, combiner, limit)
-        })
-        .map_err(crate::Error::Query)
+        self.install_search_cpu(|| crate::query::fuse_ranked_lists(lists, method, combiner, limit))
+            .map_err(crate::Error::Query)
     }
 
     /// Attribute organic RRF votes without repeating retrieval or changing L1.
@@ -1806,24 +1776,6 @@ impl<D: Directory + 'static> Searcher<D> {
     ) -> Result<Vec<crate::query::RrfScore>> {
         self.install_search_cpu(|| crate::query::rrf_scores_for_hits(lists, selected, k, combiner))
             .map_err(crate::Error::Query)
-    }
-
-    /// Retrieve independent branches and retain the complete bounded document
-    /// union. No rank fusion or cross-branch top-k runs before feature scoring.
-    pub async fn search_candidate_union(
-        &self,
-        queries: &[Arc<dyn crate::query::Query>],
-        depth: usize,
-        stats: Arc<crate::query::GlobalStats>,
-    ) -> Result<(Vec<crate::query::SearchResult>, u32)> {
-        let lists = self
-            .search_candidate_lists(queries, depth, Some(stats))
-            .await?;
-        let total_seen = lists
-            .iter()
-            .fold(0u32, |sum, (_, seen)| sum.saturating_add(*seen));
-        let union = self.merge_candidate_lists(lists.into_iter().map(|(list, _)| list))?;
-        Ok((union, total_seen))
     }
 
     /// Independent nominated lists for coordinator-side global fusion.

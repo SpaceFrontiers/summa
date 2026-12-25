@@ -93,15 +93,6 @@ impl SparseSkipEntry {
         }
     }
 
-    /// Compute the maximum possible contribution of this block to a dot product
-    ///
-    /// For a query dimension with weight `query_weight`, the maximum contribution
-    /// from this block is `query_weight * max_weight`.
-    #[inline]
-    pub fn block_max_contribution(&self, query_weight: f32) -> f32 {
-        query_weight * self.max_weight
-    }
-
     /// Read a skip entry from a 24-byte LE slice (zero-copy, no I/O).
     #[inline]
     pub fn from_bytes(b: &[u8]) -> Self {

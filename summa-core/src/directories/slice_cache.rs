@@ -24,7 +24,7 @@ use parking_lot::RwLock;
 use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
-use std::io::{self, Read, Write};
+use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -915,19 +915,6 @@ impl<D: Directory> SliceCachingDirectory<D> {
         }
 
         Ok(())
-    }
-
-    /// Serialize the cache to a writer
-    pub fn serialize_to_writer<W: Write>(&self, mut writer: W) -> io::Result<()> {
-        let data = self.serialize();
-        writer.write_all(&data)
-    }
-
-    /// Deserialize the cache from a reader
-    pub fn deserialize_from_reader<R: Read>(&self, mut reader: R) -> io::Result<()> {
-        let mut data = Vec::new();
-        reader.read_to_end(&mut data)?;
-        self.deserialize(&data)
     }
 
     /// Check if the cache is empty

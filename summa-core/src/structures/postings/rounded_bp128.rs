@@ -442,16 +442,6 @@ impl<'a> RoundedBP128Iterator<'a> {
 
         self.doc()
     }
-
-    /// Get block max score for current block (for MaxScore pruning)
-    #[inline]
-    pub fn block_max_score(&self) -> f32 {
-        if self.current_block < self.posting_list.blocks.len() {
-            self.posting_list.blocks[self.current_block].max_block_score
-        } else {
-            0.0
-        }
-    }
 }
 
 #[cfg(test)]

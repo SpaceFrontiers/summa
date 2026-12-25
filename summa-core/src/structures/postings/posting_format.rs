@@ -455,11 +455,6 @@ impl CompressionStats {
         }
     }
 
-    pub fn record_inline(&mut self, doc_count: u32) {
-        self.inline_count += 1;
-        self.inline_docs += doc_count as u64;
-    }
-
     pub fn total_terms(&self) -> u32 {
         self.bitpacked_count
             + self.simd_bp128_count

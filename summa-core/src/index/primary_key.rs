@@ -616,22 +616,6 @@ impl PrimaryKeyIndex {
             .map(|data| (data.segment_id.as_str(), data.deletion_meta.as_ref()))
     }
 
-    /// Roll back an uncommitted key registration (e.g. when channel send fails
-    /// after check_and_insert succeeded). Bloom may retain the key but that only
-    /// causes harmless false positives, never missed duplicates.
-    pub fn rollback_uncommitted_key(&self, doc: &crate::dsl::Document) {
-        if let Some(value) = doc.get_first(self.field)
-            && let Some(key) = value.as_text()
-        {
-            let mut state = self.state.lock();
-            if let Some(old) = state.uncommitted.remove(key.as_bytes()) {
-                state.pending_bytes -= old.bytes;
-                state.cancelled_bytes += CANCELLED_ROW_BYTES;
-                old.row.cancel();
-            }
-        }
-    }
-
     /// Clear uncommitted keys (e.g. on abort). Bloom may retain stale entries
     /// but that only causes harmless false positives (extra committed-segment
     /// lookups), never missed duplicates.

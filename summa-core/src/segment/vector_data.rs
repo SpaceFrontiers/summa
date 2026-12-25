@@ -367,16 +367,6 @@ impl FlatVectorData {
 
         Ok(())
     }
-
-    /// Write raw pre-quantized vector bytes to a writer (for merger streaming).
-    ///
-    /// `raw_bytes` is already in the target quantized format.
-    pub fn write_raw_vector_bytes(
-        raw_bytes: &[u8],
-        writer: &mut dyn std::io::Write,
-    ) -> std::io::Result<()> {
-        writer.write_all(raw_bytes)
-    }
 }
 
 /// Lazy flat vector data — zero-copy doc_id index, vectors via range reads.
@@ -1390,11 +1380,6 @@ impl LazyFlatVectorData {
                 self.vectors_offset..self.vectors_offset + self.vectors_byte_len,
             )
         })
-    }
-
-    /// Logical exact-vector bytes; ANN-backed vectors share these bytes with ANN.
-    pub fn vector_bytes_len(&self) -> u64 {
-        self.vectors_byte_len
     }
 
     /// Persisted lookup bytes, including its small directories, or zero for flat storage.
