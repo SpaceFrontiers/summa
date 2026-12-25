@@ -113,6 +113,10 @@ export function buildQuery(q: Query): PbQuery {
       },
     };
   }
+  if ("maxSim" in q) {
+    return { maxSim: { field: q.maxSim.field, vectors: q.maxSim.vectors } };
+  }
+
   if ("binaryDenseVector" in q) {
     const bv = q.binaryDenseVector;
     return {
@@ -166,6 +170,7 @@ export function buildQuery(q: Query): PbQuery {
           name: weightedQuery.name ?? "",
           scope: weightedQuery.scope === "chunk" ? ScoreScope.SCORE_SCOPE_CHUNK : weightedQuery.scope === "document" ? ScoreScope.SCORE_SCOPE_DOCUMENT : ScoreScope.SCORE_SCOPE_UNSPECIFIED,
           scoreOnly: weightedQuery.scoreOnly ?? false,
+          scoreDepth: weightedQuery.scoreDepth ?? 0,
         })),
         method:
           fusion.method === "candidates" ? PbFusionMethod.FUSION_CANDIDATES : fusion.method === "normalized_weighted_sum"
@@ -187,6 +192,7 @@ export function buildQuery(q: Query): PbQuery {
     "sparseVector",
     "denseVector",
     "binaryDenseVector",
+    "maxSim",
     "boost",
     "range",
     "prefix",

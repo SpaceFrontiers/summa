@@ -7,6 +7,7 @@ use super::{
 use crate::Result;
 use crate::segment::SegmentReader;
 use crate::structures::{BlockPostingList, PostingList, TERMINATED};
+use futures::{StreamExt, stream};
 
 const MAX_SHORT_DOCS: usize = 512;
 
@@ -35,8 +36,13 @@ pub(super) async fn plan(
         return Ok(None);
     }
     let mut terms = Vec::with_capacity(infos.len());
-    for info in infos {
-        let Some(metadata) = reader.text_term_info(field, &info.term).await? else {
+    let lookups: Vec<_> = infos
+        .iter()
+        .map(|info| async move { (info, reader.text_term_info(field, &info.term).await) })
+        .collect();
+    let mut lookups = stream::iter(lookups).buffered(reader.term_lookup_width());
+    while let Some((info, metadata)) = lookups.next().await {
+        let Some(metadata) = metadata? else {
             continue;
         };
         let (idf, _) = term::compute_term_idf_from_df(

@@ -1033,6 +1033,7 @@ async fn chunked_text_field_reorders_through_its_chunk_map() {
                     features: vec![CandidateFeature {
                         name: "text".into(),
                         scope: ScoreScope::Chunk,
+                        depth: None,
                         query: query.candidate_query().unwrap(),
                     }],
                     model: Some(

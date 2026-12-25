@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use log::{debug, warn};
 use summa_core::query::{
-    BinaryDenseVectorQuery, DenseVectorQuery, LazyGlobalStats, MAX_DENSE_NPROBE,
+    BinaryDenseVectorQuery, DenseVectorQuery, LazyGlobalStats, MAX_DENSE_NPROBE, MaxSimQuery,
     MultiValueCombiner, RerankerConfig, SparseVectorQuery,
 };
 use summa_core::structures::QueryWeighting;
@@ -810,6 +810,12 @@ pub fn convert_query_with_rarity(
             );
             query = query.with_combiner(combiner);
             Ok(Box::new(query))
+        }
+        Some(ProtoQueryType::MaxSim(maxsim)) => {
+            let field = schema
+                .get_field(&maxsim.field)
+                .ok_or_else(|| format!("Field '{}' not found", maxsim.field))?;
+            Ok(Box::new(MaxSimQuery::new(field, maxsim.vectors.clone())))
         }
         Some(ProtoQueryType::Range(range_query)) => convert_range_query(range_query, schema),
         Some(ProtoQueryType::Prefix(prefix_query)) => {

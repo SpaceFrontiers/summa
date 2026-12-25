@@ -1,10 +1,12 @@
-//! MaxSim reranking end to end, against scores computed from the raw vectors.
+//! MaxSim reranking and L1 branches end to end, against scores computed from
+//! the raw vectors.
 
 use crate::directories::RamDirectory;
 use crate::dsl::{Document, Field};
 use crate::index::{Index, IndexConfig, IndexWriter};
 use crate::query::{
-    MAX_MAXSIM_QUERY_VECTORS, MultiValueCombiner, RerankerConfig, SearchResult, TermQuery,
+    BoostQuery, CandidateFeature, CandidateScoringPlan, MAX_MAXSIM_QUERY_VECTORS, MaxSimQuery,
+    MultiValueCombiner, Query, RankingModel, RerankerConfig, ScoreScope, SearchResult, TermQuery,
 };
 
 const DIM: usize = 16;
@@ -223,6 +225,168 @@ async fn maxsim_reranking_rejects_what_it_cannot_score() {
             .await
             .unwrap_err()
             .to_string();
+        assert!(error.contains(reason), "{reason}: {error}");
+    }
+}
+
+/// A plan of the text branch and MaxSim, ranked by `formula`.
+fn plan(
+    fixture: &Fixture,
+    late: impl Query,
+    depth: Option<usize>,
+    formula: &str,
+) -> CandidateScoringPlan {
+    CandidateScoringPlan {
+        features: vec![
+            CandidateFeature {
+                name: "text".into(),
+                scope: ScoreScope::Document,
+                depth: None,
+                query: TermQuery::text(fixture.body, "wanted")
+                    .candidate_query()
+                    .unwrap(),
+            },
+            CandidateFeature {
+                name: "late".into(),
+                scope: ScoreScope::Document,
+                depth,
+                query: late.candidate_query().unwrap(),
+            },
+        ],
+        backfill: true,
+        model: Some(
+            RankingModel::compile(
+                formula,
+                &["text", "late"],
+                &std::collections::BTreeMap::from([("late".into(), -100.0)]),
+            )
+            .unwrap(),
+        ),
+        export_passages: 1,
+        all_passages: false,
+        seed_document_passages: false,
+        document_combiner: MultiValueCombiner::Max,
+    }
+}
+
+#[tokio::test]
+async fn maxsim_branch_joins_other_scores_and_equals_the_reranker() {
+    for quantization in ["f32", "uint8"] {
+        let fixture = fixture(quantization).await;
+        let index = fixture.index().await;
+        let searcher = index.reader().await.unwrap().searcher().await.unwrap();
+        let query = Vectors(99).many(7);
+        let text = TermQuery::text(fixture.body, "wanted");
+        let found = searcher.search(&text, 60).await.unwrap();
+        let reranked: rustc_hash::FxHashMap<_, _> = fixture
+            .rerank(&index, &config(fixture.late, &query), 60)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, hit)| ((hit.segment_id, hit.doc_id), hit.score))
+            .collect();
+
+        // The mean over the query vectors, added to the first-stage score.
+        let mean = BoostQuery::new(MaxSimQuery::new(fixture.late, query.concat()), 1.0 / 7.0);
+        let scored = searcher
+            .score_candidates_with_retrieved(
+                &found,
+                &plan(&fixture, mean, None, "late + text"),
+                None,
+                &[(0, &found)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(scored.len(), 60);
+        let without = fixture.documents.iter().filter(|d| d.is_empty()).count();
+        assert_eq!(reranked.len(), 60 - without);
+        for candidate in &scored {
+            let hit = &candidate.result;
+            let [text, late] = candidate.features.document[..] else {
+                panic!("two features")
+            };
+            let expected = reranked.get(&(hit.segment_id, hit.doc_id));
+            assert_eq!(late, expected.map(|sum| sum * (1.0 / 7.0)));
+            // A document without vectors stays, with the default of the formula.
+            let total = late.map_or(-100.0, f64::from) + f64::from(text.unwrap());
+            assert_eq!(hit.score, total as f32);
+        }
+    }
+}
+
+#[tokio::test]
+async fn score_depth_limits_maxsim_to_the_first_of_each_list() {
+    let fixture = fixture("uint8").await;
+    let index = fixture.index().await;
+    let searcher = index.reader().await.unwrap().searcher().await.unwrap();
+    let text = TermQuery::text(fixture.body, "wanted");
+    let first = searcher.search(&text, 60).await.unwrap();
+    // A second branch that prefers the opposite end.
+    let mut second = first.clone();
+    second.reverse();
+    let late = || MaxSimQuery::new(fixture.late, Vectors(5).many(3).concat());
+    let mut limited = plan(&fixture, late(), Some(8), "late");
+    let mut other = limited.features[0].clone();
+    other.name = "other".into();
+    limited.features.push(other);
+    limited.model = None;
+    let retrieved: [(usize, &[SearchResult]); 2] = [(0, &first), (2, &second)];
+    let score = async |plan: &CandidateScoringPlan| {
+        let mut scored = searcher
+            .score_candidates_with_retrieved(&first, plan, None, &retrieved)
+            .await
+            .unwrap();
+        scored.sort_by_key(|row| (row.result.segment_id, row.result.doc_id));
+        scored
+    };
+    let mut full = limited.clone();
+    full.features[1].depth = None;
+    let top: Vec<_> = first[..8].iter().chain(&second[..8]).collect();
+    let mut kept = 0;
+    for (limited, full) in score(&limited).await.iter().zip(score(&full).await) {
+        let inside = top.iter().any(|hit| {
+            (hit.segment_id, hit.doc_id) == (limited.result.segment_id, limited.result.doc_id)
+        });
+        let expected = full.features.document[1].filter(|_| inside);
+        assert_eq!(limited.features.document[1], expected);
+        assert_eq!(limited.features.document[0], full.features.document[0]);
+        kept += usize::from(expected.is_some());
+    }
+    assert!(kept > 8, "both lists contribute: {kept}");
+    // Without lists to rank by, the depth has no meaning.
+    let error = searcher
+        .score_candidates(&first, &limited, None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("score depth"), "{error}");
+}
+
+#[tokio::test]
+async fn maxsim_branch_rejects_nomination_passage_scope_and_composition() {
+    let fixture = fixture("uint8").await;
+    let index = fixture.index().await;
+    let searcher = index.reader().await.unwrap().searcher().await.unwrap();
+    let query = Vectors(3).many(2);
+    let late = MaxSimQuery::new(fixture.late, query.concat());
+    let error = searcher.search(&late, 5).await.unwrap_err();
+    assert!(error.to_string().contains("score_only"), "{error}");
+
+    let mut passages = plan(&fixture, late.clone(), None, "late");
+    passages.features[1].scope = ScoreScope::Chunk;
+    let two = crate::query::BooleanQuery::new()
+        .should(late.clone())
+        .should(late.clone());
+    let mut wrong_field = late.clone();
+    wrong_field.field = fixture.body;
+    let mut short = late.clone();
+    short.vectors.pop();
+    for (bad, reason) in [
+        (passages, "document scope"),
+        (plan(&fixture, two, None, "late"), "branch of its own"),
+        (plan(&fixture, wrong_field, None, "late"), "dense_vector"),
+        (plan(&fixture, short, None, "late"), "multiple"),
+    ] {
+        let error = bad.validate(searcher.schema()).unwrap_err().to_string();
         assert!(error.contains(reason), "{reason}: {error}");
     }
 }

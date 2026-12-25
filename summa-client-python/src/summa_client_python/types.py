@@ -98,6 +98,13 @@ class BinaryDenseVectorQuery(TypedDict, total=False):
     max_ordinals_per_doc: int
 
 
+class MaxSimQuery(TypedDict):
+    """Late interaction; only for ``score_only`` fusion branches."""
+
+    field: str
+    vectors: list[float]  # query vectors of the field's dimension, one after another
+
+
 class RangeQuery(TypedDict, total=False):
     field: str  # required but total=False for optional fields
     min_u64: int

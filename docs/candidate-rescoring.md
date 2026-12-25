@@ -275,7 +275,9 @@ not schema field names or array indexes. The branch itself supplies the field,
 tokenization, phrase offsets and vector; there is no separately maintained
 scoring query that can drift from retrieval. A `score_only` branch supplies a
 feature without nominating candidates; with backfill disabled its scores remain
-missing and the model may substitute its learned default. A common `fusion.filters` applies hard
+missing and the model may substitute its learned default. `score_depth` bounds an
+expensive `score_only` branch, such as [MaxSim](maxsim-reranking.md), to the
+first documents of each nominating branch; the rest miss it. A common `fusion.filters` applies hard
 eligibility identically to every nomination branch; filters never become
 features or independent votes. Initial L1 branches support one-field scoring
 queries and SHOULD/Boost compositions; unsupported eligibility expressions

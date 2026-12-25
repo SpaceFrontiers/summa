@@ -75,6 +75,7 @@ message Query {
     BinaryDenseVectorQuery binary_dense_vector = 10;
     FusionQuery fusion = 11;  // Top-level only (cannot be nested)
     PhraseQuery phrase = 12;
+    MaxSimQuery max_sim = 13;  // score_only fusion branches only
   }
 }
 
@@ -95,6 +96,11 @@ message WeightedQuery {
   ScoreScope scope = 4;
   // Backfill this branch without using it to nominate candidates (L1/export only).
   bool score_only = 5;
+  // With score_only: compute this branch only for documents among the first
+  // score_depth of some nominating branch, each in its own order; the others
+  // miss it (L1Ranking.missing_values). 0 = every candidate. A partitioned
+  // index applies it per shard, so the global first score_depth are always in.
+  uint32 score_depth = 6;
 }
 
 // Union fusion of independently-executed sub-queries (e.g. sparse + dense
@@ -293,6 +299,16 @@ message PhraseQuery {
 message PrefixQuery {
   string field = 1;
   string prefix = 2;
+}
+
+// Late interaction (MaxSim) as an L1 feature over a multi-value dense field:
+// each query vector scores its best match among a document's vectors, and the
+// document's score is their sum (BoostQuery by 1/count gives the mean). Needs
+// SCORE_SCOPE_DOCUMENT and score_only. Computed where the vectors are stored;
+// only the score is returned. A document without vectors misses the feature.
+message MaxSimQuery {
+  string field = 1;
+  repeated float vectors = 2;  // Of the field's dimension, one after another
 }
 
 // L2 reranker: rerank L1 candidates by exact vector distance

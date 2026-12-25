@@ -211,6 +211,13 @@ async def test_named_l1_roundtrip_preserves_zero_negative_missing_and_scope():
                         "score_only": True,
                         "query": {"match": {"field": "title", "text": "hemoglobin"}},
                     },
+                    {
+                        "name": "late",
+                        "scope": "document",
+                        "score_only": True,
+                        "score_depth": 5,
+                        "query": {"max_sim": {"field": "late", "vectors": [1.0, 0.5]}},
+                    },
                 ],
                 "candidate_depth": 2,
                 "filters": [{"phrase": {"field": "body", "text": "red blood cells"}}],
@@ -227,6 +234,11 @@ async def test_named_l1_roundtrip_preserves_zero_negative_missing_and_scope():
     assert sent.query.fusion.queries[0].weight == 0.0
     assert sent.query.fusion.queries[0].scope == pb.SCORE_SCOPE_CHUNK
     assert sent.query.fusion.queries[1].score_only
+    assert sent.query.fusion.queries[1].score_depth == 0
+    late = sent.query.fusion.queries[2]
+    assert late.score_depth == 5
+    assert late.query.max_sim.field == "late"
+    assert list(late.query.max_sim.vectors) == [1.0, 0.5]
     assert sent.query.fusion.candidate_depth == 2
     assert sent.query.fusion.filters[0].phrase.text == "red blood cells"
     assert sent.l1.formula == "0.5 * dense"

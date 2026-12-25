@@ -1105,6 +1105,78 @@ async fn l1_rpc_backfills_the_union_before_top_k_and_preserves_required_phrases(
     registry.shutdown().await.unwrap();
 }
 
+/// `named_l1_request` without its filter, plus a MaxSim branch.
+fn late_l1_request(score_depth: u32) -> SearchRequest {
+    let mut request = named_l1_request();
+    let Some(query::Query::Fusion(fusion)) = request.query.as_mut().unwrap().query.as_mut() else {
+        unreachable!()
+    };
+    fusion.filters.clear();
+    fusion.candidate_depth = 3;
+    fusion.queries.push(WeightedQuery {
+        name: "late".into(),
+        scope: ScoreScope::Document as i32,
+        score_only: true,
+        score_depth,
+        query: Some(Query {
+            query: Some(query::Query::MaxSim(crate::proto::MaxSimQuery {
+                field: "rerank".into(),
+                vectors: vec![1.0, 0.0, 0.6, 0.8],
+            })),
+        }),
+        ..Default::default()
+    });
+    request.limit = 3;
+    request.l1.as_mut().unwrap().formula = "late + 0 * title".into();
+    request
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn maxsim_branch_ranks_with_the_formula_and_obeys_its_score_depth() {
+    let (_temp, registry, service) = l1_service_fixture().await;
+    let search = async |request: SearchRequest| {
+        let hits = service
+            .search(Request::new(request))
+            .await
+            .unwrap()
+            .into_inner()
+            .hits;
+        hits.into_iter()
+            .map(|hit| {
+                let late = hit.candidate_scores.unwrap().document.get("late").copied();
+                (hit.address.unwrap().doc_id, hit.score, late)
+            })
+            .collect::<Vec<_>>()
+    };
+    // Document 0 stores [1, 0], the others [0, 1]: 1 + 0.6 against 0 + 0.8.
+    let all = search(late_l1_request(0)).await;
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].0, 0);
+    assert!((all[0].1 - 1.6).abs() < 1e-2);
+    assert!(all[1..].iter().all(|hit| (hit.1 - 0.8).abs() < 1e-2));
+    // The first of each nominating branch: 0 by title, 2 by body.
+    let mut first = search(late_l1_request(1)).await;
+    first.sort_by_key(|hit| hit.0);
+    let scored: Vec<_> = first.iter().map(|hit| hit.2.is_some()).collect();
+    assert_eq!(scored, [true, false, true]);
+
+    let mut nominating = late_l1_request(0);
+    let mut depth = late_l1_request(4);
+    for request in [&mut nominating, &mut depth] {
+        let Some(query::Query::Fusion(fusion)) = request.query.as_mut().unwrap().query.as_mut()
+        else {
+            unreachable!()
+        };
+        fusion.queries[2].score_only = false;
+    }
+    for (request, reason) in [(nominating, "score_only"), (depth, "score_depth")] {
+        let status = service.search(Request::new(request)).await.unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert!(status.message().contains(reason), "{status}");
+    }
+    registry.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fusion_fast_only_type_filter_preserves_rrf_formula_and_export_matches() {
     let temp = tempfile::tempdir().unwrap();

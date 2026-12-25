@@ -1,4 +1,5 @@
-//! Late-interaction (MaxSim) reranking over a multi-valued dense field.
+//! Late-interaction (MaxSim) scoring over a multi-valued dense field, for the
+//! reranker and for score-only L1 branches.
 //!
 //! A document stores one vector per token or group of tokens. Each query
 //! vector scores its best match among them, and the document's score is the
@@ -188,6 +189,48 @@ struct Piece {
     count: usize,
 }
 
+/// What MaxSim may read and compare for one request, whichever branches and
+/// segments ask for it.
+#[derive(Default)]
+pub(crate) struct MaxSimBudget {
+    vectors: AtomicUsize,
+    bytes: AtomicUsize,
+    comparisons: AtomicUsize,
+}
+
+/// The field's configuration when `vectors` can be compared with it.
+pub(crate) fn validate_vectors<'a>(
+    entry: &'a crate::dsl::FieldEntry,
+    vectors: &[f32],
+) -> crate::error::Result<&'a crate::dsl::DenseVectorConfig> {
+    let name = &entry.name;
+    let config = entry.dense_vector_config.as_ref().ok_or_else(|| {
+        crate::Error::Query(format!(
+            "MaxSim needs a dense_vector field; '{name}' is not"
+        ))
+    })?;
+    let (values, dim) = (vectors.len(), config.dim);
+    if values == 0 || dim == 0 || !values.is_multiple_of(dim) {
+        return Err(crate::Error::Query(format!(
+            "MaxSim query vectors hold {values} values, not a positive multiple of field \
+             '{name}' dimension {dim}"
+        )));
+    }
+    let rows = values / dim;
+    if rows > MAX_MAXSIM_QUERY_VECTORS {
+        return Err(crate::Error::Query(format!(
+            "MaxSim got {rows} query vectors; at most {MAX_MAXSIM_QUERY_VECTORS} are allowed"
+        )));
+    }
+    if let Some(index) = vectors.iter().position(|value| !value.is_finite()) {
+        return Err(crate::Error::Query(format!(
+            "MaxSim query vectors contain non-finite value {} at index {index}",
+            vectors[index]
+        )));
+    }
+    Ok(config)
+}
+
 fn reserve_comparisons(
     budget: &AtomicUsize,
     count: usize,
@@ -206,8 +249,8 @@ fn reserve_comparisons(
         .map(|_| ())
         .ok_or_else(|| {
             crate::Error::Query(format!(
-                "MaxSim reranking compares more than {MAX_MAXSIM_COMPARISONS} vector pairs \
-                 ({rows} query vectors); lower candidate_limit"
+                "MaxSim compares more than {MAX_MAXSIM_COMPARISONS} vector pairs \
+                 ({rows} query vectors); lower candidate_limit or the branch's score_depth"
             ))
         })
 }
@@ -230,33 +273,33 @@ fn batches(pieces: &[Piece], batch_len: usize) -> Vec<std::ops::Range<usize>> {
     batches
 }
 
-/// Rerank candidates by MaxSim. The configuration is already validated.
-pub(super) async fn rerank_maxsim<D: crate::directories::Directory + 'static>(
+/// The MaxSim score of each `(segment, document)`: the sum over the query
+/// vectors of their best match in it. `None` for a document without stored
+/// vectors or of a segment outside this snapshot.
+pub(crate) async fn score_documents<D: crate::directories::Directory + 'static>(
     searcher: &crate::index::Searcher<D>,
-    candidates: &[SearchResult],
-    config: &RerankerConfig,
-    dim: usize,
-    final_limit: usize,
-) -> crate::error::Result<Vec<SearchResult>> {
-    let t0 = std::time::Instant::now();
-    let field_id = config.field.0;
-    let query = PreparedQuery::new(&config.maxsim_vectors, dim);
+    field: crate::Field,
+    vectors: &[f32],
+    documents: &[(u128, u32)],
+    budget: &MaxSimBudget,
+) -> crate::error::Result<Vec<Option<f32>>> {
+    let field_id = field.0;
+    let entry = searcher
+        .schema()
+        .get_field_entry(field)
+        .ok_or_else(|| crate::Error::FieldNotFound(field_id.to_string()))?;
+    let config = validate_vectors(entry, vectors)?;
+    let (dim, unit_norm) = (config.dim, config.unit_norm);
+    let query = &PreparedQuery::new(vectors, dim);
     let segments = searcher.segment_readers();
     let seg_by_id = searcher.segment_map();
 
     let mut segment_groups: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
-    let mut skipped = 0u32;
-    for (index, candidate) in candidates.iter().enumerate() {
-        match seg_by_id.get(&candidate.segment_id) {
-            Some(&segment) => segment_groups.entry(segment).or_default().push(index),
-            None => skipped += 1,
+    for (index, (segment, _)) in documents.iter().enumerate() {
+        if let Some(&segment) = seg_by_id.get(segment) {
+            segment_groups.entry(segment).or_default().push(index);
         }
     }
-
-    let vector_budget = AtomicUsize::new(0);
-    let byte_budget = AtomicUsize::new(0);
-    let comparison_budget = AtomicUsize::new(0);
-    let (query, budgets) = (&query, (&vector_budget, &byte_budget, &comparison_budget));
 
     let segment_futs =
         futures::stream::iter(segment_groups.into_iter().map(|(segment, members)| {
@@ -265,30 +308,27 @@ pub(super) async fn rerank_maxsim<D: crate::directories::Directory + 'static>(
             async move {
                 let mut scored: Vec<(usize, f32)> = Vec::new();
                 let Some(flat) = segments[segment].flat_vectors().get(&field_id) else {
-                    return Ok::<_, crate::error::Error>((scored, members.len() as u32));
+                    return Ok::<_, crate::error::Error>(scored);
                 };
                 if flat.dim != dim
                     || flat.quantization == crate::dsl::DenseVectorQuantization::Binary
                 {
                     return Err(crate::Error::Corruption(format!(
-                        "MaxSim reranker field {field_id} stores {:?} vectors of dimension {}, \
+                        "MaxSim field {field_id} stores {:?} vectors of dimension {}, \
                          expected dense vectors of dimension {dim}",
                         flat.quantization, flat.dim
                     )));
                 }
                 let vbs = flat.vector_byte_size();
                 let batch_len = rerank_batch_len(vbs);
-                let mut seg_skipped = 0u32;
                 let mut pieces = Vec::with_capacity(members.len());
                 for candidate in members {
-                    let (start, count) =
-                        flat.flat_indexes_for_doc_range(candidates[candidate].doc_id);
+                    let (start, count) = flat.flat_indexes_for_doc_range(documents[candidate].1);
                     if count == 0 {
-                        seg_skipped += 1;
                         continue;
                     }
-                    reserve_rerank_vectors(budgets.0, budgets.1, count, vbs)?;
-                    reserve_comparisons(budgets.2, count, query.rows.len())?;
+                    reserve_rerank_vectors(&budget.vectors, &budget.bytes, count, vbs)?;
+                    reserve_comparisons(&budget.comparisons, count, query.rows.len())?;
                     pieces.extend((0..count).step_by(batch_len).map(|offset| Piece {
                         candidate,
                         start: start + offset,
@@ -332,7 +372,7 @@ pub(super) async fn rerank_maxsim<D: crate::directories::Directory + 'static>(
                                 &raw[offset * vbs..end * vbs],
                                 piece.count,
                                 flat.quantization,
-                                config.unit_norm,
+                                unit_norm,
                                 &mut workspace,
                                 &mut best,
                             )?;
@@ -346,22 +386,56 @@ pub(super) async fn rerank_maxsim<D: crate::directories::Directory + 'static>(
                         Ok::<_, crate::error::Error>(())
                     })?;
                 }
-                Ok((scored, seg_skipped))
+                Ok(scored)
             }
         }))
         .buffer_unordered(MAX_CONCURRENT_RERANK_SEGMENTS);
     futures::pin_mut!(segment_futs);
 
-    let mut results = Vec::with_capacity(candidates.len());
-    while let Some((scored, seg_skipped)) = segment_futs.try_next().await? {
-        skipped = skipped.saturating_add(seg_skipped);
-        results.extend(scored.into_iter().map(|(candidate, score)| SearchResult {
-            doc_id: candidates[candidate].doc_id,
-            score,
-            segment_id: candidates[candidate].segment_id,
-            positions: Vec::new(),
-        }));
+    let mut scores = vec![None; documents.len()];
+    while let Some(scored) = segment_futs.try_next().await? {
+        for (document, score) in scored {
+            scores[document] = Some(score);
+        }
     }
+    Ok(scores)
+}
+
+/// Rerank candidates by MaxSim. The configuration is already validated.
+pub(super) async fn rerank_maxsim<D: crate::directories::Directory + 'static>(
+    searcher: &crate::index::Searcher<D>,
+    candidates: &[SearchResult],
+    config: &RerankerConfig,
+    final_limit: usize,
+) -> crate::error::Result<Vec<SearchResult>> {
+    let t0 = std::time::Instant::now();
+    let field_id = config.field.0;
+    let budget = MaxSimBudget::default();
+    let documents: Vec<_> = candidates
+        .iter()
+        .map(|candidate| (candidate.segment_id, candidate.doc_id))
+        .collect();
+    let scores = score_documents(
+        searcher,
+        config.field,
+        &config.maxsim_vectors,
+        &documents,
+        &budget,
+    )
+    .await?;
+    let mut results: Vec<_> = documents
+        .into_iter()
+        .zip(scores)
+        .filter_map(|((segment_id, doc_id), score)| {
+            Some(SearchResult {
+                doc_id,
+                score: score?,
+                segment_id,
+                positions: Vec::new(),
+            })
+        })
+        .collect();
+    let skipped = (candidates.len() - results.len()) as u32;
     report_skipped_candidates(searcher, "maxsim", field_id, skipped, candidates.len());
 
     results.sort_unstable_by(compare_search_results_desc);
@@ -372,11 +446,11 @@ pub(super) async fn rerank_maxsim<D: crate::directories::Directory + 'static>(
     }
     log::debug!(
         "[maxsim_rerank] field {field_id}: {} candidates -> {} results (skipped {skipped}, \
-         {} query vectors, {} stored vectors, rrf_k={}): {:.1}ms",
+         {} query values, {} stored vectors, rrf_k={}): {:.1}ms",
         candidates.len(),
         results.len(),
-        query.rows.len(),
-        vector_budget.load(AtomicOrdering::Relaxed),
+        config.maxsim_vectors.len(),
+        budget.vectors.load(AtomicOrdering::Relaxed),
         config.rrf_k,
         t0.elapsed().as_secs_f64() * 1000.0,
     );

@@ -157,6 +157,18 @@ impl CandidateScoringPlan {
                             ));
                         }
                     }
+                    ScoreComponent::MaxSim(vectors) => {
+                        if feature.scope != ScoreScope::Document
+                            || feature.query.components.len() != 1
+                        {
+                            return Err(Error::Query(format!(
+                                "L1 MaxSim branch '{}' scores whole documents: it needs document \
+                                 scope and a branch of its own",
+                                feature.name
+                            )));
+                        }
+                        crate::query::reranker::validate_maxsim_vectors(entry, vectors)?;
+                    }
                     ScoreComponent::Binary(vector) => {
                         let Some(config) = &entry.binary_dense_vector_config else {
                             return Err(Error::Query(
@@ -310,6 +322,11 @@ async fn score_field<D: Directory + 'static>(
                 )
                 .await?
             }
+            ScoreComponent::MaxSim(_) => {
+                return Err(Error::Internal(
+                    "MaxSim is scored by document, not by stored vector".into(),
+                ));
+            }
             ScoreComponent::Binary(vector) => {
                 let flat = reader.flat_vectors().get(&query.field.0).ok_or_else(|| {
                     Error::Corruption("L1 binary locations lack stored vectors".into())
@@ -339,7 +356,93 @@ async fn score_field<D: Directory + 'static>(
     Ok((result, components))
 }
 
+/// For each candidate, whether a retrieved list has it among its first `depth`.
+fn within_depth(
+    depth: usize,
+    retrieved: &[(usize, &[SearchResult])],
+    candidates: &[SearchResult],
+) -> Vec<bool> {
+    let mut top: Vec<_> = retrieved
+        .iter()
+        .flat_map(|(_, hits)| hits.iter().take(depth))
+        .map(|hit| (hit.segment_id, hit.doc_id))
+        .collect();
+    top.sort_unstable();
+    top.dedup();
+    candidates
+        .iter()
+        .map(|hit| top.binary_search(&(hit.segment_id, hit.doc_id)).is_ok())
+        .collect()
+}
+
+/// Which candidates each feature may be computed for; `None` is all of them.
+fn depth_masks(
+    plan: &CandidateScoringPlan,
+    retrieved: &[(usize, &[SearchResult])],
+    candidates: &[SearchResult],
+) -> Result<Vec<Option<Vec<bool>>>> {
+    plan.features
+        .iter()
+        .enumerate()
+        .map(|(index, feature)| {
+            let Some(depth) = feature.depth else {
+                return Ok(None);
+            };
+            if retrieved.is_empty() || retrieved.iter().any(|&(branch, _)| branch == index) {
+                return Err(Error::Query(format!(
+                    "score depth of L1 branch '{}' needs other branches to nominate and the \
+                     branch itself to only score",
+                    feature.name
+                )));
+            }
+            Ok(Some(within_depth(depth, retrieved, candidates)))
+        })
+        .collect()
+}
+
 impl<D: Directory + 'static> Searcher<D> {
+    /// Document scores of every MaxSim feature, by candidate; empty for the
+    /// other features. Segments are read side by side.
+    async fn score_maxsim_features(
+        &self,
+        candidates: &[SearchResult],
+        plan: &CandidateScoringPlan,
+        masks: &[Option<Vec<bool>>],
+    ) -> Result<Vec<Vec<Option<f32>>>> {
+        let budget = crate::query::reranker::MaxSimBudget::default();
+        let mut scores = vec![Vec::new(); plan.features.len()];
+        for ((feature, mask), scores) in plan.features.iter().zip(masks).zip(&mut scores) {
+            let Some((ScoreComponent::MaxSim(vectors), _)) = feature.query.components.first()
+            else {
+                continue;
+            };
+            let chosen: Vec<_> = (0..candidates.len())
+                .filter(|&i| mask.as_ref().is_none_or(|mask| mask[i]))
+                .collect();
+            let documents: Vec<_> = chosen
+                .iter()
+                .map(|&i| (candidates[i].segment_id, candidates[i].doc_id))
+                .collect();
+            let found = crate::query::reranker::score_maxsim_documents(
+                self,
+                feature.query.field,
+                vectors,
+                &documents,
+                &budget,
+            )
+            .await?;
+            scores.resize(candidates.len(), None);
+            let mut component = [vec![0.0]];
+            for (i, score) in chosen.into_iter().zip(found) {
+                if let Some(score) = score {
+                    component[0][0] = score;
+                    scores[i] = Some(feature.query.document.score(&component, &[(0, 0)])?);
+                }
+            }
+        }
+        Ok(scores)
+    }
+
     /// Complete BM25 statistics over this immutable snapshot, including on
     /// native-async and WASM where the synchronous lazy cache is unavailable.
     pub async fn candidate_text_stats(
@@ -467,6 +570,12 @@ impl<D: Directory + 'static> Searcher<D> {
             })
         } else {
             None
+        };
+        let masks = depth_masks(plan, retrieved, candidates)?;
+        let maxsim = if plan.backfill {
+            self.score_maxsim_features(candidates, plan, &masks).await?
+        } else {
+            vec![Vec::new(); plan.features.len()]
         };
         let names: Vec<&str> = plan.features.iter().map(|f| f.name.as_str()).collect();
         let count = names.len();
@@ -636,19 +745,35 @@ impl<D: Directory + 'static> Searcher<D> {
                 if !plan.backfill {
                     continue;
                 }
+                if !maxsim[feature_index].is_empty() {
+                    for (values, &i) in doc_values.iter_mut().zip(&candidate_indices) {
+                        values[feature_index] = maxsim[feature_index][i];
+                    }
+                    continue;
+                }
+                let wanted = |document: usize| {
+                    masks[feature_index]
+                        .as_ref()
+                        .is_none_or(|mask| mask[candidate_indices[document]])
+                };
                 let missing_documents: Vec<_> = documents
                     .iter()
                     .enumerate()
                     .filter_map(|(i, &doc)| {
-                        (feature.scope == ScoreScope::Chunk
-                            || doc_values[i][feature_index].is_none())
+                        (wanted(i)
+                            && (feature.scope == ScoreScope::Chunk
+                                || doc_values[i][feature_index].is_none()))
                         .then_some(doc)
                     })
                     .collect();
                 let missing_passages: Vec<_> = nominated
                     .iter()
                     .copied()
-                    .filter(|key| passages[&(key.doc, key.ordinal)][feature_index].is_none())
+                    .filter(|key| {
+                        passages[&(key.doc, key.ordinal)][feature_index].is_none()
+                            && (masks[feature_index].is_none()
+                                || documents.binary_search(&key.doc).is_ok_and(&wanted))
+                    })
                     .collect();
                 let mut locations = if feature.scope == ScoreScope::Chunk && !plan.all_passages {
                     reader
@@ -911,6 +1036,7 @@ mod tests {
                 &CandidateFeature {
                     name: "sparse".into(),
                     scope: ScoreScope::Chunk,
+                    depth: None,
                     query,
                 },
                 &locations,

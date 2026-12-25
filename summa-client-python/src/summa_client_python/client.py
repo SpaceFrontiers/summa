@@ -1033,6 +1033,12 @@ def _build_query(q: dict[str, Any]) -> pb.Query:
             )
         )
 
+    if "max_sim" in q:
+        late = q["max_sim"]
+        return pb.Query(
+            max_sim=pb.MaxSimQuery(field=late["field"], vectors=late["vectors"])
+        )
+
     if "binary_dense_vector" in q:
         bv = q["binary_dense_vector"]
         return pb.Query(
@@ -1109,6 +1115,7 @@ def _build_query(q: dict[str, Any]) -> pb.Query:
                             "chunk": pb.SCORE_SCOPE_CHUNK,
                         }[wq.get("scope")],
                         score_only=wq.get("score_only", False),
+                        score_depth=wq.get("score_depth", 0),
                     )
                     for wq in f["queries"]
                 ],
@@ -1129,6 +1136,7 @@ def _build_query(q: dict[str, Any]) -> pb.Query:
         "sparse_vector",
         "dense_vector",
         "binary_dense_vector",
+        "max_sim",
         "boost",
         "range",
         "prefix",

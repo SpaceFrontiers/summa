@@ -1928,11 +1928,13 @@ async fn test_bmp_reorder_multi_field_scores_without_inverse_sidecars() {
                 CandidateFeature {
                     name: "a".into(),
                     scope: ScoreScope::Document,
+                    depth: None,
                     query: query.candidate_query().unwrap(),
                 },
                 CandidateFeature {
                     name: "b".into(),
                     scope: ScoreScope::Document,
+                    depth: None,
                     query: other.candidate_query().unwrap(),
                 },
             ],

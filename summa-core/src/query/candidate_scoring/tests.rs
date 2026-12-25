@@ -97,6 +97,7 @@ async fn prepared_backfill_keeps_distinct_queries_and_quantizations_correct_acro
             features.push(CandidateFeature {
                 name: format!("dense_{i}_{j}"),
                 scope: ScoreScope::Document,
+                depth: None,
                 query: DenseVectorQuery::new(field, vector)
                     .with_combiner(MultiValueCombiner::Avg)
                     .candidate_query()
@@ -111,6 +112,7 @@ async fn prepared_backfill_keeps_distinct_queries_and_quantizations_correct_acro
         features.push(CandidateFeature {
             name: format!("sparse_{i}"),
             scope: ScoreScope::Document,
+            depth: None,
             query: SparseVectorQuery::new(sparse, terms)
                 .with_combiner(MultiValueCombiner::Sum)
                 .candidate_query()
@@ -121,6 +123,7 @@ async fn prepared_backfill_keeps_distinct_queries_and_quantizations_correct_acro
         features.push(CandidateFeature {
             name: format!("binary_{i}"),
             scope: ScoreScope::Document,
+            depth: None,
             query: crate::query::BinaryDenseVectorQuery::new(binary, vector)
                 .candidate_query()
                 .unwrap(),
@@ -193,6 +196,7 @@ async fn index_creation_configures_phrase_limits_for_ranking_and_collection_afte
                     features: vec![CandidateFeature {
                         name: "phrase".into(),
                         scope: ScoreScope::Document,
+                        depth: None,
                         query: PhraseQuery::new(field, vec![b"term".to_vec(); count])
                             .candidate_query()
                             .unwrap(),
@@ -282,6 +286,7 @@ async fn long_phrase_features_keep_every_term_in_ranking_and_collection() {
                     features: vec![CandidateFeature {
                         name: "phrase".into(),
                         scope,
+                        depth: None,
                         query: phrase.candidate_query().unwrap(),
                     }],
                     backfill: true,
@@ -324,6 +329,7 @@ async fn long_phrase_features_keep_every_term_in_ranking_and_collection() {
         features: vec![CandidateFeature {
             name: "phrase".into(),
             scope: ScoreScope::Document,
+            depth: None,
             query: PhraseQuery::new(plain, vec![b"term0".to_vec(); 301])
                 .candidate_query()
                 .unwrap(),
@@ -395,6 +401,7 @@ async fn l1_preserves_organic_zero_and_negative_scores_and_backfills_only_missin
             .map(|(name, vector)| CandidateFeature {
                 name: name.into(),
                 scope: ScoreScope::Chunk,
+                depth: None,
                 query: DenseVectorQuery::new(field, vector)
                     .candidate_query()
                     .unwrap(),
@@ -513,26 +520,31 @@ async fn cross_vertical_backfill(sparse_format: SparseFormat) {
             CandidateFeature {
                 name: "bm25".into(),
                 scope: ScoreScope::Chunk,
+                depth: None,
                 query: term.candidate_query().unwrap(),
             },
             CandidateFeature {
                 name: "phrase".into(),
                 scope: ScoreScope::Chunk,
+                depth: None,
                 query: phrase.candidate_query().unwrap(),
             },
             CandidateFeature {
                 name: "sparse".into(),
                 scope: ScoreScope::Chunk,
+                depth: None,
                 query: sparse_query.candidate_query().unwrap(),
             },
             CandidateFeature {
                 name: "dense".into(),
                 scope: ScoreScope::Chunk,
+                depth: None,
                 query: dense_query.candidate_query().unwrap(),
             },
             CandidateFeature {
                 name: "profile".into(),
                 scope: ScoreScope::Document,
+                depth: None,
                 query: profile_query.candidate_query().unwrap(),
             },
         ],
@@ -689,6 +701,7 @@ async fn cross_vertical_backfill(sparse_format: SparseFormat) {
         document_plan.features = vec![CandidateFeature {
             name: "dense".into(),
             scope: ScoreScope::Document,
+            depth: None,
             query: DenseVectorQuery::new(dense, vec![1.0, 0.0])
                 .with_combiner(combiner)
                 .candidate_query()
@@ -740,6 +753,7 @@ async fn cross_vertical_backfill(sparse_format: SparseFormat) {
     composition.features = vec![CandidateFeature {
         name: "dense".into(),
         scope: ScoreScope::Document,
+        depth: None,
         query: CandidateQuery::sum([
             DenseVectorQuery::new(dense, vec![1.0, 0.0])
                 .with_combiner(MultiValueCombiner::Max)
@@ -821,6 +835,7 @@ async fn absent_text_in_an_entire_segment_is_missing_not_zero_or_unsupported() {
         features: vec![CandidateFeature {
             name: "profile".into(),
             scope: ScoreScope::Document,
+            depth: None,
             query: TermQuery::text(profile, "hemoglobin")
                 .candidate_query()
                 .unwrap(),
@@ -895,6 +910,7 @@ async fn maxscore_backfill_preserves_ordinals_across_block_boundaries_and_distin
         features: vec![CandidateFeature {
             name: "sparse".into(),
             scope: ScoreScope::Chunk,
+            depth: None,
             query: SparseVectorQuery::new(field, vec![(1, 0.25)])
                 .candidate_query()
                 .unwrap(),
@@ -969,6 +985,7 @@ async fn single_copy_sparse_backfill_preserves_missing_zero_and_organic_scores()
         features: vec![CandidateFeature {
             name: "sparse".into(),
             scope: ScoreScope::Document,
+            depth: None,
             query: sparse_query.candidate_query().unwrap(),
         }],
         model: Some(
@@ -1093,16 +1110,19 @@ async fn stored_only_vectors_rescore_candidates_and_never_nominate() {
             CandidateFeature {
                 name: "sparse".into(),
                 scope: ScoreScope::Chunk,
+                depth: None,
                 query: sparse_query.candidate_query().unwrap(),
             },
             CandidateFeature {
                 name: "dense".into(),
                 scope: ScoreScope::Chunk,
+                depth: None,
                 query: dense_query.candidate_query().unwrap(),
             },
             CandidateFeature {
                 name: "binary".into(),
                 scope: ScoreScope::Chunk,
+                depth: None,
                 query: binary_query.candidate_query().unwrap(),
             },
         ],

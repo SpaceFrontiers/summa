@@ -173,12 +173,16 @@ The reader submits up to eight disjoint spans concurrently if they total
 at most 512 KiB. For larger or more fragmented selections, it keeps
 the largest gap unread and groups the other pages into at most two
 spans. Each span splits at the usual 4 MiB read limit. Residual pages
-still route by document interval. Every candidate must match an actual
+route by document interval. A candidate already found among the
+score-ordered pages needs none; adjacent pages the others need are read
+as one range, up to eight ranges at once. Every candidate must match an actual
 posting before it contributes to a result.
 
 For eligible exact two-token phrases, the reader intersects document
-IDs, recovers logical position cursors and checks positions in batches
-ordered by an upper bound on phrase frequency. That bound uses the first
+IDs, recovers logical position cursors and checks positions in growing
+batches (32, 96, then the rest) ordered by an upper bound on phrase
+frequency. Candidates below the current last result are dropped before a
+batch is read, and both terms are read side by side. That bound uses the first
 term's frequency because repeated starts can share the same second
 position. Unselective verification may need the full position stream.
 Word-pair rewrites, slop, other query shapes and ordinary postings retain
@@ -232,9 +236,8 @@ The root ends at the dictionary or the footer. No Bloom filter is stored.
   prefetch skips STB6. Iteration and bounded prefix scans use demand reads.
   Synchronous queries require an inline file handle.
 
-On STB6, the impact scorer polls dictionary lookups concurrently for
-eligible Boolean top-k queries (up to eight terms) and exact two-term
-phrases. This lets a range transport combine same-file requests for
+On STB6, eligible Boolean top-k queries, required terms, remote MaxScore
+and phrases look up as many as eight terms concurrently. This lets a range transport combine same-file requests for
 independent terms. Results are consumed in query order. The transport
 controls deduplication and batching. Cached or out-of-phase reads can
 change the number of requests. Flat tables retain sequential eligibility

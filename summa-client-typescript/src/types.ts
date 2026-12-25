@@ -199,6 +199,13 @@ export interface BinaryDenseVectorQuery {
   maxOrdinalsPerDoc?: number;
 }
 
+/** Late interaction; only for `scoreOnly` fusion branches. */
+export interface MaxSimQuery {
+  field: string;
+  /** Query vectors of the field's dimension, one after another */
+  vectors: number[];
+}
+
 export interface RangeQuery {
   field: string;
   /** u64 bounds (inclusive) */
@@ -223,6 +230,8 @@ export interface WeightedQuery {
   name?: string;
   scope?: "document" | "chunk";
   scoreOnly?: boolean;
+  /** With scoreOnly: score only documents among the first N of some nominating branch (default: all) */
+  scoreDepth?: number;
   query: Query;
   /** Contribution scale (default: 1.0) */
   weight?: number;
@@ -258,6 +267,7 @@ export type Query =
   | { sparseVector: SparseVectorQuery }
   | { denseVector: DenseVectorQuery }
   | { binaryDenseVector: BinaryDenseVectorQuery }
+  | { maxSim: MaxSimQuery }
   | { boost: BoostQuery }
   | { all: AllQuery }
   | { range: RangeQuery }

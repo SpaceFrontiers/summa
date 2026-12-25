@@ -205,6 +205,153 @@ async fn partitioned_binary_filters_and_passage_bounds_survive_real_rpc() {
     }
 }
 
+/// Late interaction runs where the vectors are: shards return scores only, and
+/// the broker's page equals the order over all documents.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the summa-server binary; see module docs"]
+async fn partitioned_maxsim_branch_ranks_globally_and_returns_scores_only() {
+    let servers = [spawn_server(), spawn_server()];
+    for server in &servers {
+        wait_server_ready(&server.addr).await;
+    }
+    let broker = spawn_broker(
+        &[
+            format!("id=a,addr={},shard=0", servers[0].addr),
+            format!("id=b,addr={},shard=1", servers[1].addr),
+        ],
+        &["--placement", "docs*=0,1"],
+    );
+    wait_for_backends(&broker, Duration::from_secs(10)).await;
+    let name = "docs_late";
+    let mut index = broker_index_client(&broker).await;
+    let schema = format!(
+        "index {name} {{
+            field id: text<raw> [primary, indexed, stored]
+            field title: text<simple> [indexed]
+            field late: dense_vector<2, f32> [indexed<flat>]
+        }}"
+    );
+    index
+        .create_index(CreateIndexRequest {
+            index_name: name.into(),
+            schema,
+        })
+        .await
+        .unwrap();
+    wait_for_partitioned_index(&broker, name, 2).await;
+    // Unit vectors at growing angles; the last document stores none.
+    let vector = |angle: f32| vec![angle.cos(), angle.sin()];
+    let angles = |at: usize| [at as f32 * 0.1, 1.5 - at as f32 * 0.02];
+    let count = 12;
+    let documents = (0..=count)
+        .map(|at| {
+            let mut document = doc(&format!("d{at}"), "wanted");
+            if at < count {
+                document.fields.extend(angles(at).map(|angle| FieldEntry {
+                    name: "late".into(),
+                    value: Some(FieldValue {
+                        value: Some(field_value::Value::DenseVector(DenseVector {
+                            values: vector(angle),
+                        })),
+                    }),
+                }));
+            }
+            document
+        })
+        .collect();
+    index
+        .batch_index_documents(BatchIndexDocumentsRequest {
+            index_name: name.into(),
+            documents,
+        })
+        .await
+        .unwrap();
+    index
+        .commit(CommitRequest {
+            index_name: name.into(),
+        })
+        .await
+        .unwrap();
+
+    let query = [vector(0.45), vector(1.4)];
+    let title = Query {
+        query: Some(query::Query::Match(MatchQuery {
+            field: "title".into(),
+            text: "wanted".into(),
+            ..Default::default()
+        })),
+    };
+    let sum = Query {
+        query: Some(query::Query::MaxSim(MaxSimQuery {
+            field: "late".into(),
+            vectors: query.concat(),
+        })),
+    };
+    let mean = Query {
+        query: Some(query::Query::Boost(Box::new(BoostQuery {
+            boost: 0.5,
+            query: Some(Box::new(sum)),
+        }))),
+    };
+    let branch = |name: &str, query, score_only| WeightedQuery {
+        name: name.into(),
+        scope: ScoreScope::Document as i32,
+        query: Some(query),
+        score_only,
+        ..Default::default()
+    };
+    let request = SearchRequest {
+        index_name: name.into(),
+        limit: 5,
+        fields_to_load: vec!["id".into()],
+        l1: Some(L1Ranking {
+            formula: "late".into(),
+            missing_values: [("late".to_string(), -1.0)].into(),
+            ..Default::default()
+        }),
+        score_export: Some(ScoreExport::default()),
+        query: Some(Query {
+            query: Some(query::Query::Fusion(FusionQuery {
+                candidate_depth: 100,
+                queries: vec![branch("title", title, false), branch("late", mean, true)],
+                ..Default::default()
+            })),
+        }),
+        ..Default::default()
+    };
+    let mut expected: Vec<_> = (0..count)
+        .map(|at| {
+            let best = |q: &Vec<f32>| {
+                angles(at)
+                    .map(|angle| vector(angle).iter().zip(q).map(|(a, b)| a * b).sum::<f32>())
+                    .into_iter()
+                    .fold(f32::MIN, f32::max)
+            };
+            (format!("d{at}"), query.iter().map(best).sum::<f32>() / 2.0)
+        })
+        .collect();
+    expected.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut search = broker_search_client(&broker).await;
+    let page = search.search(request.clone()).await.unwrap().into_inner();
+    assert_eq!(page.hits.len(), 5);
+    for (hit, (id, score)) in page.hits.iter().zip(&expected) {
+        assert_eq!(
+            hit.fields["id"].values[0].value,
+            Some(field_value::Value::Text(id.clone()))
+        );
+        assert!((hit.score - score).abs() < 1e-3, "{} != {score}", hit.score);
+        assert_eq!(hit.fields.len(), 1, "no stored vectors come back");
+        let raw = hit.candidate_scores.as_ref().unwrap();
+        assert_eq!(raw.document["late"], hit.score);
+    }
+    // The document without vectors stays, last, with the formula's default.
+    let mut whole = request;
+    whole.limit = 20;
+    let all = search.search(whole).await.unwrap().into_inner();
+    assert_eq!(all.hits.len(), count + 1);
+    assert_eq!(all.hits[count].score, -1.0);
+}
+
 fn summa_server_bin() -> PathBuf {
     if let Ok(path) = std::env::var("SUMMA_SERVER_BIN") {
         return PathBuf::from(path);

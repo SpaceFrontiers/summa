@@ -212,7 +212,11 @@ export interface Query {
     | undefined;
   /** Top-level only (cannot be nested) */
   fusion?: FusionQuery | undefined;
-  phrase?: PhraseQuery | undefined;
+  phrase?:
+    | PhraseQuery
+    | undefined;
+  /** score_only fusion branches only */
+  maxSim?: MaxSimQuery | undefined;
 }
 
 /** Weighted sub-query for hybrid fusion */
@@ -227,6 +231,13 @@ export interface WeightedQuery {
   scope: ScoreScope;
   /** Backfill this branch without using it to nominate candidates (L1/export only). */
   scoreOnly: boolean;
+  /**
+   * With score_only: compute this branch only for documents among the first
+   * score_depth of some nominating branch, each in its own order; the others
+   * miss it (L1Ranking.missing_values). 0 = every candidate. A partitioned
+   * index applies it per shard, so the global first score_depth are always in.
+   */
+  scoreDepth: number;
 }
 
 /**
@@ -483,6 +494,19 @@ export interface PhraseQuery {
 export interface PrefixQuery {
   field: string;
   prefix: string;
+}
+
+/**
+ * Late interaction (MaxSim) as an L1 feature over a multi-value dense field:
+ * each query vector scores its best match among a document's vectors, and the
+ * document's score is their sum (BoostQuery by 1/count gives the mean). Needs
+ * SCORE_SCOPE_DOCUMENT and score_only. Computed where the vectors are stored;
+ * only the score is returned. A document without vectors misses the feature.
+ */
+export interface MaxSimQuery {
+  field: string;
+  /** Of the field's dimension, one after another */
+  vectors: number[];
 }
 
 /**
@@ -1152,6 +1176,7 @@ function createBaseQuery(): Query {
     binaryDenseVector: undefined,
     fusion: undefined,
     phrase: undefined,
+    maxSim: undefined,
   };
 }
 
@@ -1192,6 +1217,9 @@ export const Query: MessageFns<Query> = {
     }
     if (message.phrase !== undefined) {
       PhraseQuery.encode(message.phrase, writer.uint32(98).fork()).join();
+    }
+    if (message.maxSim !== undefined) {
+      MaxSimQuery.encode(message.maxSim, writer.uint32(106).fork()).join();
     }
     return writer;
   },
@@ -1305,6 +1333,14 @@ export const Query: MessageFns<Query> = {
             message.phrase = PhraseQuery.decode(reader, reader.uint32());
             continue;
           }
+          case 13: {
+            if (tag !== 106) {
+              break;
+            }
+
+            message.maxSim = MaxSimQuery.decode(reader, reader.uint32());
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -1343,6 +1379,11 @@ export const Query: MessageFns<Query> = {
         : undefined,
       fusion: isSet(object.fusion) ? FusionQuery.fromJSON(object.fusion) : undefined,
       phrase: isSet(object.phrase) ? PhraseQuery.fromJSON(object.phrase) : undefined,
+      maxSim: isSet(object.maxSim)
+        ? MaxSimQuery.fromJSON(object.maxSim)
+        : isSet(object.max_sim)
+        ? MaxSimQuery.fromJSON(object.max_sim)
+        : undefined,
     };
   },
 
@@ -1384,6 +1425,9 @@ export const Query: MessageFns<Query> = {
     if (message.phrase !== undefined) {
       obj.phrase = PhraseQuery.toJSON(message.phrase);
     }
+    if (message.maxSim !== undefined) {
+      obj.maxSim = MaxSimQuery.toJSON(message.maxSim);
+    }
     return obj;
   },
 
@@ -1424,12 +1468,15 @@ export const Query: MessageFns<Query> = {
     message.phrase = (object.phrase !== undefined && object.phrase !== null)
       ? PhraseQuery.fromPartial(object.phrase)
       : undefined;
+    message.maxSim = (object.maxSim !== undefined && object.maxSim !== null)
+      ? MaxSimQuery.fromPartial(object.maxSim)
+      : undefined;
     return message;
   },
 };
 
 function createBaseWeightedQuery(): WeightedQuery {
-  return { query: undefined, weight: 0, name: "", scope: 0, scoreOnly: false };
+  return { query: undefined, weight: 0, name: "", scope: 0, scoreOnly: false, scoreDepth: 0 };
 }
 
 export const WeightedQuery: MessageFns<WeightedQuery> = {
@@ -1448,6 +1495,9 @@ export const WeightedQuery: MessageFns<WeightedQuery> = {
     }
     if (message.scoreOnly !== false) {
       writer.uint32(40).bool(message.scoreOnly);
+    }
+    if (message.scoreDepth !== 0) {
+      writer.uint32(48).uint32(message.scoreDepth);
     }
     return writer;
   },
@@ -1505,6 +1555,14 @@ export const WeightedQuery: MessageFns<WeightedQuery> = {
             message.scoreOnly = reader.bool();
             continue;
           }
+          case 6: {
+            if (tag !== 48) {
+              break;
+            }
+
+            message.scoreDepth = reader.uint32();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -1528,6 +1586,11 @@ export const WeightedQuery: MessageFns<WeightedQuery> = {
         : isSet(object.score_only)
         ? globalThis.Boolean(object.score_only)
         : false,
+      scoreDepth: isSet(object.scoreDepth)
+        ? globalThis.Number(object.scoreDepth)
+        : isSet(object.score_depth)
+        ? globalThis.Number(object.score_depth)
+        : 0,
     };
   },
 
@@ -1548,6 +1611,9 @@ export const WeightedQuery: MessageFns<WeightedQuery> = {
     if (message.scoreOnly !== false) {
       obj.scoreOnly = message.scoreOnly;
     }
+    if (message.scoreDepth !== 0) {
+      obj.scoreDepth = Math.round(message.scoreDepth);
+    }
     return obj;
   },
 
@@ -1561,6 +1627,7 @@ export const WeightedQuery: MessageFns<WeightedQuery> = {
     message.name = object.name ?? "";
     message.scope = object.scope ?? 0;
     message.scoreOnly = object.scoreOnly ?? false;
+    message.scoreDepth = object.scoreDepth ?? 0;
     return message;
   },
 };
@@ -3805,6 +3872,105 @@ export const PrefixQuery: MessageFns<PrefixQuery> = {
     const message = createBasePrefixQuery();
     message.field = object.field ?? "";
     message.prefix = object.prefix ?? "";
+    return message;
+  },
+};
+
+function createBaseMaxSimQuery(): MaxSimQuery {
+  return { field: "", vectors: [] };
+}
+
+export const MaxSimQuery: MessageFns<MaxSimQuery> = {
+  encode(message: MaxSimQuery, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.field !== "") {
+      writer.uint32(10).string(message.field);
+    }
+    if (message.vectors.length !== 0) {
+      writer.uint32(18).fork();
+      for (const v of message.vectors) {
+        writer.float(v);
+      }
+      writer.join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): MaxSimQuery {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseMaxSimQuery();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.field = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag === 21) {
+              message.vectors.push(reader.float());
+
+              continue;
+            }
+
+            if (tag === 18) {
+              const end2 = reader.uint32() + reader.pos;
+              while (reader.pos < end2) {
+                message.vectors.push(reader.float());
+              }
+
+              continue;
+            }
+
+            break;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): MaxSimQuery {
+    return {
+      field: isSet(object.field) ? globalThis.String(object.field) : "",
+      vectors: globalThis.Array.isArray(object?.vectors) ? object.vectors.map((e: any) => globalThis.Number(e)) : [],
+    };
+  },
+
+  toJSON(message: MaxSimQuery): unknown {
+    const obj: any = {};
+    if (message.field !== "") {
+      obj.field = message.field;
+    }
+    if (message.vectors?.length) {
+      obj.vectors = message.vectors.map((e) => floatToJson(e));
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<MaxSimQuery>): MaxSimQuery {
+    return MaxSimQuery.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<MaxSimQuery>): MaxSimQuery {
+    const message = createBaseMaxSimQuery();
+    message.field = object.field ?? "";
+    message.vectors = object.vectors?.map((e) => e) || [];
     return message;
   },
 };
