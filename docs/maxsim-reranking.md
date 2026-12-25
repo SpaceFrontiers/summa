@@ -1,7 +1,7 @@
 # MaxSim (late interaction)
 
 Status: opt-in. Reranker since 2.2.16, L1 branch since 2.2.17, `maxsim` index
-after 2.2.19. Existing indexes and requests are unaffected.
+since 2.2.20. Existing indexes and requests are unaffected.
 
 A late-interaction encoder (ColBERT and its successors) gives a text or picture
 one small vector per token instead of one large vector. A query scores a
