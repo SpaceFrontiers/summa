@@ -1069,7 +1069,7 @@ export interface DocumentMutationResponse {
 
 /** Per-document error detail (e.g. duplicate primary key) */
 export interface DocumentError {
-  /** 0-based index in the request batch */
+  /** 0-based position in the request (batch or stream) */
   index: number;
   /** Human-readable error message */
   error: string;
