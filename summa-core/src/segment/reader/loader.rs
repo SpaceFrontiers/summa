@@ -6,6 +6,7 @@ use byteorder::{LittleEndian, ReadBytesExt};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::io::Cursor;
 
+use super::super::maxsim_codes::MaxSimCodes;
 use super::super::types::SegmentFiles;
 use super::super::vector_data::LazyFlatVectorData;
 use super::bmp::BmpIndex;
@@ -32,6 +33,8 @@ pub struct VectorsFileData {
     pub indexes: FxHashMap<u32, VectorIndex>,
     /// Lazy flat vectors per field — document maps and vectors stay file-backed.
     pub flat_vectors: FxHashMap<u32, LazyFlatVectorData>,
+    /// Codes of `maxsim` fields, which store no other vectors.
+    pub maxsim_codes: FxHashMap<u32, MaxSimCodes>,
     /// Logical size of the retained `.vectors` file handle. With
     /// `MmapDirectory` this is mapped address space, not resident memory.
     pub file_backed_bytes: u64,
@@ -324,9 +327,11 @@ async fn load_vectors_file_impl<D: Directory>(
 ) -> Result<VectorsFileData> {
     let mut indexes = FxHashMap::default();
     let mut flat_vectors = FxHashMap::default();
+    let mut maxsim_codes = FxHashMap::default();
     let empty = || VectorsFileData {
         indexes: FxHashMap::default(),
         flat_vectors: FxHashMap::default(),
+        maxsim_codes: FxHashMap::default(),
         file_backed_bytes: 0,
         #[cfg(feature = "native")]
         ann_fields: Vec::new(),
@@ -399,7 +404,9 @@ async fn load_vectors_file_impl<D: Directory>(
     let mut ann_toc_fields = FxHashSet::default();
     for entry in &entries {
         let inserted = match entry.index_type {
-            ann_build::FLAT_TYPE | ann_build::EXACT_LOCATIONS_TYPE => flat_toc_fields
+            ann_build::FLAT_TYPE
+            | ann_build::EXACT_LOCATIONS_TYPE
+            | ann_build::MAXSIM_CODES_TYPE => flat_toc_fields
                 .insert(entry.field_id, entry.index_type)
                 .is_none(),
             ann_build::BINARY_IVF_TYPE
@@ -539,7 +546,9 @@ async fn load_vectors_file_impl<D: Directory>(
                                     "flat vectors for field {field_id} do not match its schema type"
                                 ))
                             })?;
-                        if lazy_flat.dim != config.dim || stored_quantization != config.quantization
+                        if lazy_flat.dim != config.dim
+                            || stored_quantization != config.quantization
+                            || config.is_maxsim()
                         {
                             return Err(crate::Error::Corruption(format!(
                                 "flat vectors for field {field_id} have dimension {} and {:?} storage, schema expects {} and {:?}",
@@ -553,6 +562,34 @@ async fn load_vectors_file_impl<D: Directory>(
                         "duplicate flat-vector entry for field {field_id}"
                     )));
                 }
+            }
+            ann_build::MAXSIM_CODES_TYPE => {
+                // Nothing is trained on these.
+                if !load_ann {
+                    continue;
+                }
+                let codes = MaxSimCodes::open(handle.slice(offset..end), total_docs)
+                    .await
+                    .map_err(|error| {
+                        crate::Error::Corruption(format!(
+                            "invalid MaxSim codes for field {field_id}: {error}"
+                        ))
+                    })?;
+                let config = schema
+                    .get_field_entry(Field(field_id))
+                    .and_then(|field| field.dense_vector_config.as_ref());
+                if !config.is_some_and(|config| {
+                    config.dim == codes.dim()
+                        && config.index_type == VectorIndexType::Maxsim { bits: codes.bits() }
+                }) {
+                    return Err(crate::Error::Corruption(format!(
+                        "MaxSim codes of dimension {} and {} bits do not match the schema of \
+                         field {field_id}",
+                        codes.dim(),
+                        codes.bits()
+                    )));
+                }
+                maxsim_codes.insert(field_id, codes);
             }
             ann_build::BINARY_IVF_TYPE
             | ann_build::TQ_FLAT_TYPE
@@ -691,6 +728,7 @@ async fn load_vectors_file_impl<D: Directory>(
     Ok(VectorsFileData {
         indexes,
         flat_vectors,
+        maxsim_codes,
         file_backed_bytes: file_size,
         #[cfg(feature = "native")]
         ann_fields,

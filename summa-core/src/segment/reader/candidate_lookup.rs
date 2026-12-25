@@ -104,6 +104,12 @@ impl SegmentReader {
             }
             FieldType::DenseVector | FieldType::BinaryDenseVector => {
                 let Some(flat) = self.flat_vectors.get(&field.0) else {
+                    if self.maxsim_codes.contains_key(&field.0) {
+                        return Err(Error::Query(format!(
+                            "field {} has a maxsim index: only MaxSim can score by it",
+                            entry.name
+                        )));
+                    }
                     if self.vector_indexes.contains_key(&field.0) {
                         return Err(Error::Query(format!(
                             "candidate scoring needs stored vectors for field {}",

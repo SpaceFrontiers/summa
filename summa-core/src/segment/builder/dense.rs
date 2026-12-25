@@ -9,9 +9,7 @@ use std::io::Write;
 use rustc_hash::FxHashMap;
 
 use crate::Result;
-#[cfg(feature = "native")]
-use crate::dsl::VectorIndexType;
-use crate::dsl::{DenseVectorQuantization, Field, FieldType, Schema};
+use crate::dsl::{DenseVectorQuantization, Field, FieldType, Schema, VectorIndexType};
 use crate::segment::format::{DenseVectorTocEntry, write_dense_toc_and_footer};
 use crate::segment::vector_data::FlatVectorData;
 
@@ -277,22 +275,37 @@ pub(super) fn build_vectors_streaming(
     // payload. At most one final ANN blob is retained at a time.
     for (i, (field_id, builder)) in fields.into_iter().enumerate() {
         let data_offset = current_offset;
-        FlatVectorData::serialize_binary_from_flat_streaming(
-            builder.dim,
-            &builder.vectors,
-            &builder.doc_ids,
-            quants[i],
-            writer,
-        )
-        .map_err(crate::Error::Io)?;
-        let field_size = u64::try_from(field_sizes[i])
-            .map_err(|_| crate::Error::Internal("flat vector size exceeds u64".into()))?;
+        let maxsim = schema
+            .get_field_entry(Field(field_id))
+            .and_then(|entry| entry.dense_vector_config.as_ref())
+            .map(|config| config.index_type);
+        let (stored_type, field_size) = if let Some(VectorIndexType::Maxsim { bits }) = maxsim {
+            let size = crate::segment::maxsim_codes::write_encoded(
+                crate::segment::maxsim_codes::Codec::new(builder.dim, bits)?,
+                &builder.vectors,
+                &builder.doc_ids,
+                writer,
+            )?;
+            (super::super::ann_build::MAXSIM_CODES_TYPE, size)
+        } else {
+            FlatVectorData::serialize_binary_from_flat_streaming(
+                builder.dim,
+                &builder.vectors,
+                &builder.doc_ids,
+                quants[i],
+                writer,
+            )
+            .map_err(crate::Error::Io)?;
+            let size = u64::try_from(field_sizes[i])
+                .map_err(|_| crate::Error::Internal("flat vector size exceeds u64".into()))?;
+            (super::super::ann_build::FLAT_TYPE, size)
+        };
         current_offset = current_offset
             .checked_add(field_size)
             .ok_or_else(|| crate::Error::Internal("vector output offset exceeds u64".into()))?;
         toc.push(DenseVectorTocEntry {
             field_id,
-            index_type: super::super::ann_build::FLAT_TYPE,
+            index_type: stored_type,
             offset: data_offset,
             size: field_size,
         });

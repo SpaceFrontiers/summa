@@ -285,7 +285,13 @@ pub enum VectorIndexType {
     /// asymmetric-hashing leaf codes. Immutable segments reference one
     /// trained generation and can therefore be merged without retraining.
     Scann,
+    /// Not searchable: codes of 1, 2 or 4 bits a dimension that MaxSim scores
+    /// documents by (`docs/maxsim-reranking.md`).
+    Maxsim { bits: u8 },
 }
+
+/// Bits a dimension of a `maxsim` field that names none.
+pub const DEFAULT_MAXSIM_BITS: u8 = 2;
 
 /// Validate persisted vector/sparse options. Called on every schema entry
 /// point (index create, metadata load), so SDL/JSON/programmatic
@@ -317,9 +323,24 @@ pub(crate) fn validate_persisted_schema(schema: &Schema) -> Result<(), String> {
                 config.target_vectors,
                 !matches!(
                     config.index_type,
-                    VectorIndexType::Flat | VectorIndexType::Tq
+                    VectorIndexType::Flat | VectorIndexType::Tq | VectorIndexType::Maxsim { .. }
                 ),
             )?;
+            if let VectorIndexType::Maxsim { bits } = config.index_type {
+                if !matches!(bits, 1 | 2 | 4) {
+                    return Err(format!(
+                        "dense field '{}': MaxSim bits must be 1, 2 or 4, got {bits}",
+                        entry.name
+                    ));
+                }
+                if config.quantization != DenseVectorQuantization::F32 {
+                    return Err(format!(
+                        "dense field '{}' names a storage type, but a MaxSim index stores codes \
+                         of {bits} bits only",
+                        entry.name
+                    ));
+                }
+            }
             if config.index_type == VectorIndexType::Scann && config.soar.is_some() {
                 return Err(format!(
                     "dense field '{}' enables SOAR for ScaNN, but ScaNN SOAR secondary assignments are not implemented; set soar to null/off",
@@ -738,6 +759,14 @@ impl DenseVectorConfig {
         }
     }
 
+    /// Codes of `bits` bits a dimension, for MaxSim alone.
+    pub fn maxsim(dim: usize, bits: u8) -> Self {
+        Self {
+            index_type: VectorIndexType::Maxsim { bits },
+            ..Self::flat(dim)
+        }
+    }
+
     /// Create IVF-TQ configuration: trained coarse router, TurboQuant leaves.
     pub fn ivf_tq(dim: usize, num_clusters: Option<usize>, nprobe: usize) -> Self {
         Self {
@@ -808,6 +837,11 @@ impl DenseVectorConfig {
     /// Check if this config is flat (brute-force)
     pub fn is_flat(&self) -> bool {
         self.index_type == VectorIndexType::Flat
+    }
+
+    /// Whether the field holds codes for MaxSim and cannot be searched.
+    pub fn is_maxsim(&self) -> bool {
+        matches!(self.index_type, VectorIndexType::Maxsim { .. })
     }
 
     /// Calculate optimal number of clusters for given vector count
@@ -1100,9 +1134,15 @@ impl Schema {
                         entry.name
                     ));
                 }
+                if current.is_maxsim() {
+                    return Err(format!(
+                        "field '{}' keeps MaxSim codes only; ALTER has no vectors to index",
+                        entry.name
+                    ));
+                }
                 if matches!(
                     config.index_type,
-                    VectorIndexType::Flat | VectorIndexType::Tq
+                    VectorIndexType::Flat | VectorIndexType::Tq | VectorIndexType::Maxsim { .. }
                 ) {
                     return Err(format!(
                         "field '{}' ALTER target must be `ivf_tq` or `scann`",

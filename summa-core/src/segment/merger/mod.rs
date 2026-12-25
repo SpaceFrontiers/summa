@@ -298,10 +298,15 @@ impl SegmentMerger {
                 FieldType::DenseVector | FieldType::BinaryDenseVector => {
                     let mut vectors = MergeCapacity::default();
                     for segment in segments {
-                        let Some(flat) = segment.flat_vectors().get(&field.0) else {
+                        let flat = segment.flat_vectors().get(&field.0);
+                        let codes = segment.maxsim_codes().get(&field.0);
+                        let Some(count) = flat
+                            .map(|flat| flat.num_vectors)
+                            .or(codes.map(|codes| codes.num_vectors()))
+                        else {
                             continue;
                         };
-                        if let Some(total) = vectors.add(flat.num_vectors as u64) {
+                        if let Some(total) = vectors.add(count as u64) {
                             let value_kind = if entry.field_type == FieldType::BinaryDenseVector {
                                 "binary vectors"
                             } else {

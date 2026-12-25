@@ -773,6 +773,10 @@ impl SearchService for SearchServiceImpl {
                 *dense_totals.entry(field_id).or_default() += flat.num_vectors as u64;
                 dense_dims.entry(field_id).or_insert(flat.dim as u32);
             }
+            for (&field_id, codes) in segment.maxsim_codes() {
+                *dense_totals.entry(field_id).or_default() += codes.num_vectors() as u64;
+                dense_dims.entry(field_id).or_insert(codes.dim() as u32);
+            }
             for (&field_id, sparse_idx) in segment.sparse_indexes() {
                 *sparse_totals.entry(field_id).or_default() += sparse_idx.total_vectors as u64;
                 *sparse_postings.entry(field_id).or_default() += sparse_idx.total_postings();

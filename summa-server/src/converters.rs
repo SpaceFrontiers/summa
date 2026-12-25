@@ -1072,11 +1072,15 @@ pub fn schema_to_sdl(schema: &Schema) -> String {
                     VectorIndexType::Tq => "tq",
                     VectorIndexType::IvfTq => "ivf_tq",
                     VectorIndexType::Scann => "scann",
+                    VectorIndexType::Maxsim { .. } => "maxsim",
                 };
                 idx_params.push(idx_name.to_string());
+                if let VectorIndexType::Maxsim { bits } = cfg.index_type {
+                    idx_params.push(format!("bits: {bits}"));
+                }
                 // TQ scans every code: IVF knobs do not apply and re-parsing
                 // them would warn.
-                if cfg.index_type != VectorIndexType::Tq {
+                if cfg.index_type != VectorIndexType::Tq && !cfg.is_maxsim() {
                     if let Some(nc) = cfg.num_clusters {
                         idx_params.push(format!("num_clusters: {}", nc));
                     }
@@ -2528,6 +2532,31 @@ mod tests {
             reparsed.reorder_on_merge(),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn index_info_schema_preserves_the_maxsim_index() {
+        for (written, bits) in [("maxsim", 2), ("maxsim, bits: 4", 4)] {
+            let schema = summa_core::parse_schema(&format!(
+                "index figures {{ field late: dense_vector<128> [indexed<{written}>] }}"
+            ))
+            .unwrap();
+            let rendered = schema_to_sdl(&schema);
+            let expected = format!("late: dense_vector<128> [indexed<maxsim, bits: {bits}>]");
+            assert!(rendered.contains(&expected), "{rendered}");
+            let reparsed = summa_core::parse_schema(&rendered).unwrap();
+            let config = |schema: &Schema| {
+                let field = schema.get_field("late").unwrap();
+                schema
+                    .get_field_entry(field)
+                    .unwrap()
+                    .dense_vector_config
+                    .as_ref()
+                    .unwrap()
+                    .index_type
+            };
+            assert_eq!(config(&schema), config(&reparsed), "{rendered}");
+        }
     }
 
     #[test]

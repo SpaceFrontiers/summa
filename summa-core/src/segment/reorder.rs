@@ -1113,7 +1113,9 @@ pub(crate) async fn reorder_segment<D: Directory + DirectoryWriter>(
         (
             &src_files.vectors,
             &dst_files.vectors,
-            !reader.vector_indexes().is_empty() || !reader.flat_vectors().is_empty(),
+            !reader.vector_indexes().is_empty()
+                || !reader.flat_vectors().is_empty()
+                || !reader.maxsim_codes().is_empty(),
         ),
     ] {
         if cancellation_requested(cancellation.as_deref()) {

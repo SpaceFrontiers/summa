@@ -8,7 +8,7 @@
 pub(super) struct ByteQuery {
     pub values: Vec<i8>,
     pub scale: f32,
-    /// Of the original values.
+    /// Of `values`, in the scale of the original ones.
     pub sum: f32,
 }
 
@@ -18,11 +18,9 @@ impl ByteQuery {
             .iter()
             .fold(0.0f32, |largest, v| largest.max(v.abs()));
         let scale = if largest > 0.0 { largest / 127.0 } else { 1.0 };
-        Self {
-            values: vector.iter().map(|v| (v / scale).round() as i8).collect(),
-            scale,
-            sum: vector.iter().sum(),
-        }
+        let values: Vec<i8> = vector.iter().map(|v| (v / scale).round() as i8).collect();
+        let sum = values.iter().map(|&value| f32::from(value)).sum::<f32>() * scale;
+        Self { values, scale, sum }
     }
 }
 
@@ -241,7 +239,7 @@ mod tests {
     fn a_query_keeps_its_direction_in_bytes() {
         let query = ByteQuery::new(&[0.5, -0.25, 0.0, 0.125]);
         assert_eq!(query.values, [127, -64, 0, 32]);
-        assert_eq!(query.sum, 0.375);
+        assert_eq!(query.sum, 95.0 * query.scale);
         assert_eq!(ByteQuery::new(&[0.0; 3]).values, [0; 3]);
     }
 }

@@ -117,6 +117,7 @@ use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::maxsim_codes::MaxSimCodes;
 use super::vector_data::LazyFlatVectorData;
 use crate::directories::{Directory, FileHandle, OwnedBytes};
 use crate::dsl::{DenseVectorQuantization, Document, Field, Schema};
@@ -1968,6 +1969,8 @@ pub struct SegmentReader {
     vector_indexes: FxHashMap<u32, VectorIndex>,
     /// Lazy flat vectors per field — document maps and vectors stay file-backed.
     flat_vectors: FxHashMap<u32, LazyFlatVectorData>,
+    /// Codes of `maxsim` fields.
+    maxsim_codes: FxHashMap<u32, MaxSimCodes>,
     /// Logical size of the retained `.vectors` file handle.
     dense_file_backed_bytes: u64,
     /// One immutable generation of all index-global ANN artifacts.
@@ -2118,6 +2121,7 @@ impl SegmentReader {
         let dense_file_backed_bytes = vectors_data.file_backed_bytes;
         let vector_indexes = vectors_data.indexes;
         let flat_vectors = vectors_data.flat_vectors;
+        let maxsim_codes = vectors_data.maxsim_codes;
 
         // Fields served by an ANN index only touch flat vectors for scattered
         // rerank reads — disable readahead for them once at open. Flat-only
@@ -2128,6 +2132,10 @@ impl SegmentReader {
             if vector_indexes.contains_key(field_id) {
                 lazy_flat.advise_random_access();
             }
+        }
+        #[cfg(feature = "native")]
+        for codes in maxsim_codes.values() {
+            codes.advise_random_access();
         }
 
         // Load sparse vector indexes from .sparse file (MaxScore + BMP)
@@ -2194,6 +2202,15 @@ impl SegmentReader {
                     "dense vectors: {} ANN + {} flat fields",
                     vector_indexes.len(),
                     flat_vectors.len()
+                ));
+            }
+            for (field_id, codes) in &maxsim_codes {
+                parts.push(format!(
+                    "maxsim field {field_id}: {} vectors of {} docs in {} bits, {}",
+                    codes.num_vectors(),
+                    codes.num_docs(),
+                    codes.bits(),
+                    crate::format_bytes(codes.byte_size())
                 ));
             }
             for (field_id, idx) in &sparse_indexes {
@@ -2268,6 +2285,7 @@ impl SegmentReader {
             schema,
             vector_indexes,
             flat_vectors,
+            maxsim_codes,
             dense_file_backed_bytes,
             trained_vectors: Arc::new(crate::segment::TrainedVectorStructures::default()),
             sparse_indexes,
@@ -2388,6 +2406,9 @@ impl SegmentReader {
         // Priority 4: doc-id maps
         for flat in self.flat_vectors.values_mut() {
             flat.pin_doc_ids(policy.mode, &mut remaining, &mut dense_report);
+        }
+        for codes in self.maxsim_codes.values_mut() {
+            codes.pin_documents(policy.mode, &mut remaining, &mut dense_report);
         }
         for bmp in self.bmp_indexes.values_mut() {
             bmp.pin_doc_maps(policy.mode, &mut remaining, &mut sparse_report);
@@ -2626,6 +2647,11 @@ impl SegmentReader {
         &self.flat_vectors
     }
 
+    /// Codes of `maxsim` fields, which are in no other vector map.
+    pub fn maxsim_codes(&self) -> &FxHashMap<u32, MaxSimCodes> {
+        &self.maxsim_codes
+    }
+
     /// Get a fast-field reader for a specific field.
     pub fn fast_field(
         &self,
@@ -2735,7 +2761,8 @@ impl SegmentReader {
                 .flat_vectors
                 .values()
                 .map(LazyFlatVectorData::estimated_heap_bytes)
-                .sum::<usize>();
+                .sum::<usize>()
+            + self.maxsim_codes.len() * size_of::<MaxSimCodes>();
 
         #[cfg(feature = "native")]
         let (sparse_heap_bytes, dense_heap_bytes) = (
@@ -3073,6 +3100,21 @@ impl SegmentReader {
                 }
             }
         }
+        for (&field_id, codes) in &self.maxsim_codes {
+            if fields.is_some_and(|set| !set.contains(&field_id)) {
+                continue;
+            }
+            match codes.vectors(local_doc_id).await {
+                Ok(vectors) => {
+                    for vector in vectors {
+                        doc.add_dense_vector(Field(field_id), vector);
+                    }
+                }
+                Err(error) => {
+                    log::warn!("Failed to hydrate MaxSim field {field_id}: {error}");
+                }
+            }
+        }
 
         Ok(Some(doc))
     }
@@ -3207,6 +3249,13 @@ impl SegmentReader {
                 entry.name
             ))
         })?;
+        if config.is_maxsim() {
+            return Err(Error::Query(format!(
+                "field '{}' has a maxsim index: MaxSim scores documents by it, but it cannot be \
+                 searched",
+                entry.name
+            )));
+        }
 
         if query.is_empty() {
             return Err(Error::Query(format!(

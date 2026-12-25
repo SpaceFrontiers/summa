@@ -141,6 +141,7 @@ stored_with_config = { "stored" ~ "<" ~ "multi" ~ ">" }
 //   indexed
 //   indexed<positions>  # for phrase queries
 //   indexed<flat>       # brute-force search (no ANN index)
+//   indexed<maxsim, bits: 2> # low-bit codes for MaxSim, not searchable
 //   indexed<ivf_tq> # global IVF with TurboQuant residual leaves
 //   indexed<ivf_tq, num_clusters: 262144, nprobe: 64>
 //   indexed<quantization: uint8, weight_threshold: 0.1>  # for sparse vectors
@@ -148,7 +149,7 @@ stored_with_config = { "stored" ~ "<" ~ "multi" ~ ">" }
 //   indexed<quantization: uint8, query<tokenizer: "model/name", weighting: idf>>  # with query config
 indexed_with_config = { "indexed" ~ "<" ~ index_config_params ~ ">" }
 index_config_params = { index_config_param ~ ("," ~ index_config_param)* }
-index_config_param = { block_size_kwarg | bmp_block_size_kwarg | bmp_forward_index_kwarg | bmp_grid_bits_kwarg | sparse_max_weight_kwarg | seismic_postings_kwarg | seismic_cluster_size_kwarg | seismic_summary_energy_kwarg | seismic_forward_compression_kwarg | index_type_kwarg | num_clusters_kwarg | target_vectors_kwarg | tree_levels_kwarg | nprobe_kwarg | prefix_bits_kwarg | prefix_rerank_kwarg | routing_kwarg | quantization_kwarg | weight_threshold_kwarg | pruning_kwarg | min_terms_kwarg | sparse_format_kwarg | sparse_dims_kwarg | doc_mass_kwarg | soar_kwarg | query_config_block | positions_kwarg | chunked_kwarg | common_grams_kwarg | bm25_k1_kwarg | bm25_b_kwarg | index_type_spec }
+index_config_param = { block_size_kwarg | maxsim_bits_kwarg | bmp_block_size_kwarg | bmp_forward_index_kwarg | bmp_grid_bits_kwarg | sparse_max_weight_kwarg | seismic_postings_kwarg | seismic_cluster_size_kwarg | seismic_summary_energy_kwarg | seismic_forward_compression_kwarg | index_type_kwarg | num_clusters_kwarg | target_vectors_kwarg | tree_levels_kwarg | nprobe_kwarg | prefix_bits_kwarg | prefix_rerank_kwarg | routing_kwarg | quantization_kwarg | weight_threshold_kwarg | pruning_kwarg | min_terms_kwarg | sparse_format_kwarg | sparse_dims_kwarg | doc_mass_kwarg | soar_kwarg | query_config_block | positions_kwarg | chunked_kwarg | common_grams_kwarg | bm25_k1_kwarg | bm25_b_kwarg | index_type_spec }
 // Position tracking modes:
 //   positions - full tracking (element ordinal + token position)
 //   ordinal - only element ordinal for multi-valued fields
@@ -169,7 +170,9 @@ bm25_k1_kwarg = { "k1" ~ ":" ~ bm25_param_spec }
 bm25_b_kwarg = { "b" ~ ":" ~ bm25_param_spec }
 bm25_param_spec = @{ ASCII_DIGIT+ ~ ("." ~ ASCII_DIGIT+)? }
 index_type_kwarg = { "index" ~ ":" ~ index_type_spec }
-index_type_spec = { "flat" | "ivf_tq" | "ivf" | "scann" | "tq" }
+index_type_spec = { "flat" | "ivf_tq" | "ivf" | "scann" | "tq" | "maxsim" }
+// Bits a dimension of a `maxsim` field: 1, 2 (default) or 4.
+maxsim_bits_kwarg = { "bits" ~ ":" ~ nprobe_spec }
 num_clusters_kwarg = { "num_clusters" ~ ":" ~ num_clusters_spec }
 num_clusters_spec = @{ ASCII_DIGIT+ }
 target_vectors_kwarg = { "target_vectors" ~ ":" ~ target_vectors_spec }

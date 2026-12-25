@@ -27,6 +27,7 @@ pub(crate) mod prefetch_gate;
 pub use deletion::DeletionMeta;
 pub(crate) mod format;
 pub(crate) mod logical_address;
+pub(crate) mod maxsim_codes;
 #[cfg(feature = "native")]
 mod merger;
 pub(crate) mod reader;
@@ -64,6 +65,7 @@ pub(crate) use reader::bmp::BMP_SUPERBLOCK_SIZE;
 pub(crate) use reader::combine_ordinal_results;
 #[cfg(feature = "native")]
 pub mod pin;
+pub use maxsim_codes::MaxSimCodes;
 pub use reader::{
     BmpDimStats, DensePlanCache, SegmentReader, SparseIndex, VectorIndex, VectorOrdinals,
     VectorSearchResult,

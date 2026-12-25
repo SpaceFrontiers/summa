@@ -18,6 +18,8 @@ pub const IVF_TQ_TYPE: u8 = 8;
 pub const SCANN_AH_TYPE: u8 = 9;
 /// ScaNN binary-Hamming payload tied to one global trained model.
 pub const SCANN_BINARY_TYPE: u8 = 10;
+/// Low-bit codes that only MaxSim reads; the field stores nothing else.
+pub const MAXSIM_CODES_TYPE: u8 = 12;
 
 // --- Native-only builder/serialization functions ---
 

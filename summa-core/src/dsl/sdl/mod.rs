@@ -303,6 +303,7 @@ struct IndexConfig {
     num_clusters: Option<usize>,
     target_vectors: Option<u64>,
     tree_levels: Option<u8>,
+    maxsim_bits: Option<u8>,
     nprobe: Option<usize>,
     prefix_bits: Option<usize>,
     prefix_rerank: Option<usize>,
@@ -453,6 +454,11 @@ fn set_index_type(config: &mut IndexConfig, spec: &str) {
             config.binary_index_type = Some(BinaryIndexType::Scann);
         }
         "tq" => config.index_type = Some(VectorIndexType::Tq),
+        "maxsim" => {
+            config.index_type = Some(VectorIndexType::Maxsim {
+                bits: super::schema::DEFAULT_MAXSIM_BITS,
+            });
+        }
         _ => {}
     }
 }
@@ -516,6 +522,13 @@ fn parse_single_index_config_param(
                 } else {
                     config.prefix_rerank = Some(value);
                 }
+            }
+        }
+        Rule::maxsim_bits_kwarg => {
+            if let Some(value) = p.into_inner().next() {
+                config.maxsim_bits = Some(value.as_str().parse().map_err(|_| {
+                    Error::Schema(format!("bits '{}' is not 1, 2 or 4", value.as_str()))
+                })?);
             }
         }
         Rule::tree_levels_kwarg => {
@@ -1066,6 +1079,11 @@ fn parse_field_def(pair: pest::iterators::Pair<Rule>) -> Result<FieldDef> {
 fn reject_scann_options_for_non_dense_vector(config: &IndexConfig, field_kind: &str) -> Result<()> {
     if config.index_type == Some(super::schema::VectorIndexType::Scann)
         || config.binary_index_type == Some(super::schema::BinaryIndexType::Scann)
+        || matches!(
+            config.index_type,
+            Some(super::schema::VectorIndexType::Maxsim { .. })
+        )
+        || config.maxsim_bits.is_some()
         || config.tree_levels.is_some()
         || config.target_vectors.is_some()
         || config.prefix_bits.is_some()
@@ -1088,7 +1106,9 @@ fn apply_index_config_to_binary_dense_vector(
             "target_vectors must be greater than zero".to_string(),
         ));
     }
-    if idx_cfg.index_type.is_some() && idx_cfg.binary_index_type.is_none() {
+    if (idx_cfg.index_type.is_some() && idx_cfg.binary_index_type.is_none())
+        || idx_cfg.maxsim_bits.is_some()
+    {
         return Err(Error::Schema(
             "binary dense vectors support only 'flat', 'ivf', or 'scann' index types".to_string(),
         ));
@@ -1179,6 +1199,14 @@ fn apply_index_config_to_dense_vector(
     if let Some(index_type) = idx_cfg.index_type {
         config.index_type = index_type;
     }
+    if let super::schema::VectorIndexType::Maxsim { bits } = config.index_type {
+        return apply_maxsim_to_dense_vector(config, bits, &idx_cfg);
+    }
+    if idx_cfg.maxsim_bits.is_some() {
+        return Err(Error::Schema(
+            "'bits' is only valid for the 'maxsim' index".to_string(),
+        ));
+    }
     if idx_cfg.target_vectors.is_some()
         && matches!(
             config.index_type,
@@ -1240,6 +1268,32 @@ fn apply_index_config_to_dense_vector(
     }
 
     apply_soar_to_dense_vector(config, idx_cfg)?;
+    Ok(())
+}
+
+/// A `maxsim` field is not searched, so nothing that shapes a search applies.
+fn apply_maxsim_to_dense_vector(
+    config: &mut DenseVectorConfig,
+    default_bits: u8,
+    idx_cfg: &IndexConfig,
+) -> Result<()> {
+    for (option, present) in [
+        ("num_clusters", idx_cfg.num_clusters.is_some()),
+        ("target_vectors", idx_cfg.target_vectors.is_some()),
+        ("tree_levels", idx_cfg.tree_levels.is_some()),
+        ("nprobe", idx_cfg.nprobe.is_some()),
+        ("routing", idx_cfg.ivf_routing.is_some()),
+        ("soar", matches!(idx_cfg.soar, SoarDirective::Enabled(_))),
+    ] {
+        if present {
+            return Err(Error::Schema(format!(
+                "'{option}' does not apply to the 'maxsim' index, which cannot be searched"
+            )));
+        }
+    }
+    let bits = idx_cfg.maxsim_bits.unwrap_or(default_bits);
+    let quantization = config.quantization;
+    *config = DenseVectorConfig::maxsim(config.dim, bits).with_quantization(quantization);
     Ok(())
 }
 
@@ -2937,6 +2991,35 @@ mod tests {
         assert_eq!(config.dim, 1536);
         assert_eq!(config.num_clusters, Some(512));
         assert_eq!(config.nprobe, 64);
+    }
+
+    #[test]
+    fn maxsim_index_takes_its_bits_and_nothing_else() {
+        let parse = |params: &str| {
+            parse_sdl(&format!(
+                "index figures {{ field late: dense_vector<128> [indexed<{params}>] }}"
+            ))
+        };
+        for (params, bits) in [
+            ("maxsim", 2),
+            ("maxsim, bits: 1", 1),
+            ("maxsim, bits: 4", 4),
+        ] {
+            let schema = parse(params).unwrap()[0].to_schema();
+            let entry = schema.get_field_entry(schema.get_field("late").unwrap());
+            let config = entry.unwrap().dense_vector_config.clone().unwrap();
+            let expected = crate::dsl::schema::VectorIndexType::Maxsim { bits };
+            assert_eq!(config.index_type, expected, "{params}");
+            assert_eq!(config.dim, 128);
+        }
+        for (params, reason) in [
+            ("maxsim, nprobe: 8", "nprobe"),
+            ("maxsim, num_clusters: 8", "num_clusters"),
+            ("flat, bits: 2", "bits"),
+        ] {
+            let error = parse(params).unwrap_err().to_string();
+            assert!(error.contains(reason), "{params}: {error}");
+        }
     }
 
     #[test]

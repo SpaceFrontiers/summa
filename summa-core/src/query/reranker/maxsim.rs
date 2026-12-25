@@ -7,6 +7,7 @@
 //! See `docs/maxsim-reranking.md`.
 
 mod bytes;
+mod codes;
 
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
@@ -306,6 +307,12 @@ pub(crate) async fn score_documents<D: crate::directories::Directory + 'static>(
             #[allow(clippy::redundant_locals)]
             let segments = &segments;
             async move {
+                if let Some(codes) = segments[segment].maxsim_codes().get(&field_id) {
+                    return codes::score_segment(
+                        searcher, codes, query, documents, members, budget,
+                    )
+                    .await;
+                }
                 let mut scored: Vec<(usize, f32)> = Vec::new();
                 let Some(flat) = segments[segment].flat_vectors().get(&field_id) else {
                     return Ok::<_, crate::error::Error>(scored);
