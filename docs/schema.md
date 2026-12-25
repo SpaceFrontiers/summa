@@ -433,8 +433,13 @@ field e: dense_vector<768, f16> [indexed<ivf_tq, routing: hnsw, nprobe: 64>]
 field e: dense_vector<768, f16> [indexed<tq>]                                  # training-free TQ
 field e: dense_vector<768, f16> [indexed<scann, num_clusters: 10000000, tree_levels: 2, nprobe: 1024>]
 field e: dense_vector<768, f16> [indexed<flat>]                                # exact full scan
+field e: dense_vector<128> [indexed<maxsim, bits: 2>]                          # late vectors, MaxSim only
 field e: dense_vector<768> [stored]                                            # stored, not indexed
 ```
+
+`maxsim` stores the vectors of a late-interaction model in 1, 2 or 4 bits a
+dimension. It ranks candidates and cannot be searched; see
+[MaxSim](maxsim-reranking.md#storage).
 
 `tq` ignores `num_clusters`, `nprobe`, `routing`, and `soar` (it scans every
 code) and warns when they are set; `rerank_factor` applies unchanged.

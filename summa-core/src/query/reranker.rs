@@ -128,6 +128,11 @@ fn validate_reranker_config<D: crate::directories::Directory + 'static>(
                 "reranker matryoshka_dims is not supported with maxsim_vectors".to_string(),
             ));
         }
+    } else if field_config.is_maxsim() {
+        return Err(crate::Error::Query(format!(
+            "field '{}' has a maxsim index: rerank by it with maxsim_vectors",
+            entry.name
+        )));
     } else if config.vector.len() != field_config.dim {
         return Err(crate::Error::Query(format!(
             "reranker vector dimension {} does not match field '{}' dimension {}",

@@ -71,11 +71,18 @@ struct Fixture {
 /// Three segments of documents with 0 to 12 vectors each, and one with more
 /// than a scoring batch holds.
 async fn fixture(quantization: &str) -> Fixture {
+    fixture_of(&format!(
+        "dense_vector<{DIM}, {quantization}> [indexed<flat>]"
+    ))
+    .await
+}
+
+async fn fixture_of(late: &str) -> Fixture {
     let schema = crate::dsl::parse_single_index(&format!(
         "index documents {{
-            field name: text [indexed, stored]
+            field name: text [indexed, stored, primary]
             field body: text [indexed]
-            field late: dense_vector<{DIM}, {quantization}> [indexed<flat>]
+            field late: {late}
         }}"
     ))
     .unwrap()
@@ -194,6 +201,149 @@ async fn maxsim_reranking_matches_exhaustive_scores_before_and_after_a_merge() {
     }
 }
 
+/// Codes keep only what decodes from them, so scores are compared with the
+/// vectors a document comes back with.
+#[tokio::test]
+async fn maxsim_index_scores_its_decoded_vectors_through_merges_and_deletions() {
+    for bits in [1, 2, 4] {
+        let fixture = fixture_of(&format!(
+            "dense_vector<{DIM}> [indexed<maxsim, bits: {bits}>]"
+        ))
+        .await;
+        let query = Vectors(99).many(7);
+        let config = config(fixture.late, &query);
+        let mut before: Option<Vec<(usize, f32)>> = None;
+        for step in ["three segments", "merged", "compacted"] {
+            if step != "three segments" {
+                let mut writer = IndexWriter::open(fixture.dir.clone(), IndexConfig::default())
+                    .await
+                    .unwrap();
+                if step == "compacted" {
+                    writer.init_primary_key_dedup().await.unwrap();
+                    for name in (0..60).step_by(3) {
+                        writer.delete_primary_key(&name.to_string()).unwrap();
+                    }
+                    writer.commit().await.unwrap();
+                }
+                writer.force_merge_with_compaction(true).await.unwrap();
+            }
+            let index = fixture.index().await;
+            let segments = index.segment_readers().await.unwrap();
+            assert_eq!(segments.len(), if step == "three segments" { 3 } else { 1 });
+            let kept = |name: usize| step != "compacted" || !name.is_multiple_of(3);
+            let stored: usize = segments
+                .iter()
+                .map(|segment| segment.maxsim_codes()[&fixture.late.0].num_vectors())
+                .sum();
+            let documents = fixture.documents.iter().enumerate();
+            let given = documents.filter(|(name, _)| kept(*name));
+            assert_eq!(
+                stored,
+                given.map(|(_, vectors)| vectors.len()).sum::<usize>()
+            );
+
+            let searcher = index.reader().await.unwrap().searcher().await.unwrap();
+            let text = TermQuery::text(fixture.body, "wanted");
+            let (hits, _) = searcher
+                .search_and_rerank(&text, 60, 60, &config)
+                .await
+                .unwrap();
+            let mut scores = Vec::new();
+            for hit in hits {
+                let doc = searcher.doc(hit.segment_id, hit.doc_id).await.unwrap();
+                let doc = doc.unwrap();
+                let name: usize = doc
+                    .get_first(fixture.name)
+                    .and_then(|name| name.as_text())
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let decoded: Vec<Vec<f32>> = doc
+                    .get_all(fixture.late)
+                    .map(|value| value.as_dense_vector().unwrap().to_vec())
+                    .collect();
+                assert_eq!(decoded.len(), fixture.documents[name].len());
+                let expected = maxsim(&query, &decoded);
+                assert!(
+                    (hit.score - expected).abs() < 2e-2,
+                    "{bits} bits, {step}, document {name}: {} != {expected}",
+                    hit.score
+                );
+                scores.push((name, hit.score));
+            }
+            scores.sort_by_key(|(name, _)| *name);
+            let documents = fixture.documents.iter().enumerate();
+            let wanted = documents.filter(|(name, vectors)| kept(*name) && !vectors.is_empty());
+            assert!(
+                scores
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .eq(wanted.map(|(name, _)| name))
+            );
+            // Codes are copied, never made again.
+            if let Some(mut before) = before {
+                before.retain(|(name, _)| kept(*name));
+                assert_eq!(scores, before, "{bits} bits, {step}");
+            }
+            before = Some(scores);
+        }
+    }
+}
+
+#[tokio::test]
+async fn maxsim_index_refuses_every_use_but_maxsim() {
+    let fixture = fixture_of(&format!("dense_vector<{DIM}> [indexed<maxsim>]")).await;
+    let index = fixture.index().await;
+    let searcher = index.reader().await.unwrap().searcher().await.unwrap();
+    let vector = Vectors(3).next();
+    let dense = crate::query::DenseVectorQuery::new(fixture.late, vector.clone());
+    let error = searcher.search(&dense, 5).await.unwrap_err().to_string();
+    assert!(error.contains("cannot be searched"), "{error}");
+
+    let mut single = config(fixture.late, &[]);
+    single.vector = vector;
+    let error = fixture.rerank(&index, &single, 5).await.unwrap_err();
+    assert!(error.to_string().contains("maxsim_vectors"), "{error}");
+
+    let text = TermQuery::text(fixture.body, "wanted");
+    let found = searcher.search(&text, 60).await.unwrap();
+    let error = searcher
+        .score_candidates_with_retrieved(
+            &found,
+            &plan(&fixture, dense, None, "late"),
+            None,
+            &[(0, &found)],
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("only MaxSim"), "{error}");
+}
+
+#[tokio::test]
+async fn maxsim_index_rejects_options_that_mean_nothing_to_it() {
+    for (late, reason) in [
+        ("dense_vector<8> [indexed<maxsim, bits: 3>]", "1, 2 or 4"),
+        ("dense_vector<8, uint8> [indexed<maxsim>]", "storage type"),
+        ("dense_vector<8> [indexed<maxsim, nprobe: 9>]", "nprobe"),
+        ("dense_vector<8> [indexed<flat, bits: 2>]", "maxsim"),
+    ] {
+        let parsed = crate::dsl::parse_single_index(&format!("index t {{ field late: {late} }}"));
+        let error = match parsed {
+            Err(error) => error,
+            Ok(parsed) => IndexWriter::create(
+                RamDirectory::new(),
+                parsed.to_schema(),
+                IndexConfig::default(),
+            )
+            .await
+            .err()
+            .expect(late),
+        };
+        assert!(error.to_string().contains(reason), "{late}: {error}");
+    }
+}
+
 #[tokio::test]
 async fn maxsim_reranking_rejects_what_it_cannot_score() {
     let fixture = fixture("uint8").await;
@@ -271,8 +421,12 @@ fn plan(
 
 #[tokio::test]
 async fn maxsim_branch_joins_other_scores_and_equals_the_reranker() {
-    for quantization in ["f32", "uint8"] {
-        let fixture = fixture(quantization).await;
+    for late in [
+        "dense_vector<16> [indexed<flat>]",
+        "dense_vector<16, uint8> [indexed<flat>]",
+        "dense_vector<16> [indexed<maxsim>]",
+    ] {
+        let fixture = fixture_of(late).await;
         let index = fixture.index().await;
         let searcher = index.reader().await.unwrap().searcher().await.unwrap();
         let query = Vectors(99).many(7);

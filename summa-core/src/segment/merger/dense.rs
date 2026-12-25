@@ -23,6 +23,7 @@ use crate::Result;
 use crate::directories::{Directory, DirectoryWriter};
 use crate::dsl::{DenseVectorQuantization, FieldType, VectorIndexType};
 use crate::segment::format::{DenseVectorTocEntry, write_dense_toc_and_footer};
+use crate::segment::maxsim_codes::copy_documents;
 use crate::segment::reader::SegmentReader;
 use crate::segment::types::SegmentFiles;
 use crate::segment::vector_data::{FlatVectorData, dequantize_raw};
@@ -230,6 +231,7 @@ impl SegmentMerger {
             quantization: DenseVectorQuantization,
         }
         let mut fields_to_write: Vec<FieldInfo> = Vec::new();
+        let mut maxsim_fields = Vec::new();
 
         for (field, entry) in self.schema.fields() {
             self.ensure_not_cancelled()?;
@@ -238,6 +240,14 @@ impl SegmentMerger {
                 FieldType::DenseVector | FieldType::BinaryDenseVector
             ) || !(entry.indexed || entry.stored)
             {
+                continue;
+            }
+            if entry
+                .dense_vector_config
+                .as_ref()
+                .is_some_and(|config| config.is_maxsim())
+            {
+                maxsim_fields.push(field.0);
                 continue;
             }
 
@@ -287,7 +297,12 @@ impl SegmentMerger {
             });
         }
 
-        if fields_to_write.is_empty() {
+        maxsim_fields.retain(|field| {
+            segments
+                .iter()
+                .any(|segment| segment.maxsim_codes().contains_key(field))
+        });
+        if fields_to_write.is_empty() && maxsim_fields.is_empty() {
             return Ok(0);
         }
 
@@ -563,6 +578,30 @@ impl SegmentMerger {
                     writer.write_all(&[0u8; 8][..pad as usize])
                 })?;
             }
+        }
+
+        for field_id in maxsim_fields {
+            let (sources, offsets): (Vec<_>, Vec<_>) = segments
+                .iter()
+                .zip(&doc_offs)
+                .filter_map(|(segment, &offset)| {
+                    Some((segment.maxsim_codes().get(&field_id)?, offset))
+                })
+                .unzip();
+            let offset = writer.offset();
+            let size = copy_documents(
+                &sources,
+                |source, doc| Some(offsets[source] + doc),
+                &mut writer,
+                || self.ensure_not_cancelled(),
+            )
+            .await?;
+            toc.push(DenseVectorTocEntry {
+                field_id,
+                index_type: crate::segment::ann_build::MAXSIM_CODES_TYPE,
+                offset,
+                size,
+            });
         }
 
         // Write TOC + footer

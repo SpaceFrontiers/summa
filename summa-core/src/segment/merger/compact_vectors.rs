@@ -17,7 +17,7 @@ impl SegmentMerger {
         files: &SegmentFiles,
         budget: usize,
     ) -> Result<usize> {
-        if source.flat_vectors().is_empty() {
+        if source.flat_vectors().is_empty() && source.maxsim_codes().is_empty() {
             return Ok(0);
         }
         let mut writer = OffsetWriter::new(dir.streaming_writer_cold(&files.vectors).await?);
@@ -153,6 +153,26 @@ impl SegmentMerger {
                 offset,
                 size: writer.offset() - offset,
             });
+        }
+        let mut fields: Vec<_> = source.maxsim_codes().iter().collect();
+        fields.sort_unstable_by_key(|(field, _)| **field);
+        for (&field_id, codes) in fields {
+            let offset = writer.offset();
+            let size = crate::segment::maxsim_codes::copy_documents(
+                &[codes],
+                |_, doc| rows.get(doc),
+                &mut writer,
+                || self.ensure_not_cancelled(),
+            )
+            .await?;
+            if size > 0 {
+                entries.push(DenseVectorTocEntry {
+                    field_id,
+                    index_type: crate::segment::ann_build::MAXSIM_CODES_TYPE,
+                    offset,
+                    size,
+                });
+            }
         }
         let offset = writer.offset();
         write_dense_toc_and_footer(&mut writer, offset, &entries)?;

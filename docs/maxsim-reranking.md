@@ -1,7 +1,7 @@
 # MaxSim (late interaction)
 
-Status: opt-in. Reranker since 2.2.16, L1 branch since 2.2.17. No format change;
-existing indexes and requests are unaffected.
+Status: opt-in. Reranker since 2.2.16, L1 branch since 2.2.17, `maxsim` index
+after 2.2.19. Existing indexes and requests are unaffected.
 
 A late-interaction encoder (ColBERT and its successors) gives a text or picture
 one small vector per token instead of one large vector. A query scores a
@@ -11,19 +11,94 @@ It does not nominate by it.
 
 ## Storage
 
-The document's vectors are repeated values of an ordinary dense field:
+The document's vectors are repeated values of a dense field, best with the index
+made for them:
 
 ```
-field late: dense_vector<128, uint8> [indexed<flat>]
+field late: dense_vector<128> [indexed<maxsim>]             # 2 bits a dimension
+field late: dense_vector<128> [indexed<maxsim, bits: 4>]    # 1, 2 or 4
+field late: dense_vector<128, uint8> [indexed<flat>]        # whole vectors
 ```
 
 Leave out `stored`: it would keep a second, larger copy in the document store.
-`flat` stores them once, in document order, with a 6-byte document and ordinal
-entry each. They are read only for candidates and stay evictable. `uint8` maps
-`[-1, 1]` to 256 steps shared by all vectors: 134 bytes a vector at 128
-dimensions. Merges copy the values as for any flat field. Limiting how many
-vectors a document has is the writer's choice; grouping similar token vectors
-and storing the group means keeps most of the quality.
+Vectors are read only for candidates and stay evictable. Merges copy them.
+
+| Field of 128 dimensions | Bytes a vector | Bytes a document | 32 vectors |
+| --- | ---: | ---: | ---: |
+| `flat`, `uint8` | 134 | | 4,288 |
+| `maxsim`, 4 bits | 68 | 136 | 2,312 |
+| `maxsim`, 2 bits | 36 | 136 | 1,288 |
+| `maxsim`, 1 bit | 20 | 136 | 776 |
+
+`flat` holds a 6-byte document and ordinal entry a vector, `maxsim` an 8-byte
+one a document. These tables are what stays in memory.
+
+A `maxsim` field serves MaxSim alone. Searching it, scoring candidates by it as
+a dense vector or reranking by one vector is an error, and so are options that
+shape a search, such as `nprobe`. The type and its bits are fixed when the field
+is created: to change them, index the documents again. Retrieved values are the
+decoded vectors, at unit length. A server that does not know `maxsim` cannot
+open the index.
+
+### How `maxsim` stores vectors
+
+The late vectors of one document point much the same way. What they share says
+nothing about which document is better, yet takes most of the range of a plain
+low-bit code. Each document therefore keeps the mean of its vectors once, a byte
+a dimension, and each vector only its difference from that mean: a code of a few
+bits a dimension and two 2-byte factors. One restores the difference's length,
+the other makes the decoded vector a unit vector again. Nothing is trained, so
+there is no codebook to build, version or share between segments.
+
+### Choosing bits and vectors
+
+15,967 figures of scientific papers with 63 judged questions, encoded by a 9B
+late model; similar token vectors were grouped and the group means stored.
+Agreement compares with MaxSim over all token vectors: the share of its first
+ten found, and the rank correlation within the 100 best by a dense vector.
+
+| Vectors, format | Bytes | Same first ten | Rank correlation | nDCG@5 with dense |
+| --- | ---: | ---: | ---: | ---: |
+| 32, `uint8` | 4,288 | 0.662 | 0.803 | 0.851 |
+| 32, 4 bits | 2,312 | 0.675 | 0.814 | 0.856 |
+| 32, 2 bits | 1,288 | 0.663 | 0.803 | 0.856 |
+| 32, 1 bit | 776 | 0.608 | 0.751 | 0.841 |
+| 64, `uint8` | 8,576 | 0.741 | 0.897 | |
+| 64, 4 bits | 4,488 | 0.751 | 0.908 | 0.851 |
+| 64, 2 bits | 2,440 | 0.735 | 0.886 | 0.848 |
+| 64, 1 bit | 1,416 | 0.662 | 0.812 | 0.840 |
+
+The rows of 32 come from an index, those of 64 from a model of the same
+arithmetic. Differences of nDCG here are within the noise of 63 questions;
+agreement is the finer guide.
+
+- Two bits rank like `uint8` in under a third of the space.
+- Room is better spent on vectors than on bits: 64 vectors of 2 bits agree more
+  than 32 of any width. [Count Bytes, Not Vectors](https://arxiv.org/abs/2612.23342)
+  finds the same for page pictures.
+- One bit without the mean agreed far less in a separate run of 128 vectors
+  (0.47 against 0.71).
+- Product quantization needs trained codebooks for little or nothing. Along
+  dimensions it reached 0.746 / 0.891 against 0.730 / 0.887 for scalar codes of
+  equal size with 64 vectors, and less than them with 32;
+  [across vectors](#product-quantization) it was no better.
+
+### Product quantization
+
+A codebook for each dimension and each group of vector positions codes the same
+dimension of several vectors in one byte. It suits models that emit a fixed
+number of vectors with a role each and are trained with the codebooks. Group
+means have neither, and codebooks fitted on half of the figures gave, for 32
+vectors:
+
+| Bytes | Across vectors | One scalar code a value |
+| ---: | ---: | ---: |
+| 1,024 | 0.663 / 0.801 | 0.663 / 0.800 |
+| 512 | 0.594 / 0.749 | 0.603 / 0.765 |
+
+The scalar codes here subtract one mean of the whole corpus, which saves the
+document's own. Summa keeps a mean per document because the corpus mean would
+have to be trained and fixed before the first commit.
 
 Binary fields are not supported: a request for one is an error.
 
@@ -102,3 +177,20 @@ instruction with AVX-VNNI or AVX-512 VNNI, 16 with AVX2, eight stored vectors
 side by side. Only the best one is then scored exactly, so scores are those of
 the dense reranker. A near tie may go to the runner-up, within the rounding of
 the query. Other element types use the kernels of the dense reranker. Native and async directories take the same path.
+
+`maxsim` fields are read a document at a time, without a separate read for its
+mean. Codes are spread to a byte each in windows of 16 KB and go through the
+same whole-number kernels; each score adds the query's product with the mean.
+Nothing is multiplied again: rounding the query to signed bytes moves a score far
+less than the codes do.
+
+`cargo run --release -p summa-core --example maxsim_rerank -- <empty directory>`
+measures 20,000 documents of 64 vectors, one candidate batch at a time, on two
+cores of a 2.9 GHz Xeon with the files in memory (median ms):
+
+| Candidates × query vectors | `uint8` | 4 bits | 2 bits | 1 bit |
+| --- | ---: | ---: | ---: | ---: |
+| 100 × 14 | 0.94 | 0.83 | 0.45 | 0.40 |
+| 100 × 32 | 1.18 | 0.85 | 0.74 | 0.71 |
+| 100 × 64 | 2.07 | 1.44 | 1.34 | 1.29 |
+| 1,000 × 14 | 7.08 | 4.71 | 4.08 | 4.12 |

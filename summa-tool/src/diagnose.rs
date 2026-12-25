@@ -479,6 +479,19 @@ async fn diagnose_segment(
             probe_cost,
         });
     }
+    for (&field_id, codes) in segment.maxsim_codes() {
+        dense_fields.push(DenseFieldReport {
+            field: field_name(field_id),
+            kind: "maxsim",
+            flat_vectors: codes.num_vectors(),
+            flat_bytes: codes.byte_size(),
+            exact_storage: "codes",
+            exact_lookup_bytes: 0,
+            ann: None,
+            sample: None,
+            probe_cost: None,
+        });
+    }
     dense_fields.sort_by(|a, b| a.field.cmp(&b.field));
 
     let residency = if options.residency {
