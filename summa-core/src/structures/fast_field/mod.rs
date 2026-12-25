@@ -1362,24 +1362,6 @@ impl FastFieldReader {
             .collect()
     }
 
-    /// Iterate multi-values for a doc, calling `f` for each. Returns true if `f` ever returns true (short-circuit).
-    /// Handles multi-block columns correctly by finding the right block.
-    #[inline]
-    pub fn for_each_multi_value(&self, doc_id: u32, mut f: impl FnMut(u64) -> bool) -> bool {
-        let (bi, start, end) = self.block_value_range(doc_id);
-        if start >= end {
-            return false;
-        }
-        let block = &self.blocks[bi];
-        for idx in start..end {
-            let raw = codec::auto_read(block.value_data.as_slice(), idx as usize);
-            if f(self.remap_ordinal(bi, raw)) {
-                return true;
-            }
-        }
-        false
-    }
-
     /// Batch-scan all values in a single-value column, calling `f(doc_id, raw_value)` for each.
     ///
     /// Uses `auto_read_batch` internally (one codec dispatch per batch of up to 256 values),
@@ -1640,12 +1622,6 @@ impl TextDictReader {
         }
         let data = file_data.slice(dict_start..pos);
         Ok(Self::new_lazy(data, count))
-    }
-
-    /// Open from raw dict bytes (already length-prefixed entries).
-    pub fn open_from_raw(raw_dict: &OwnedBytes, count: u32) -> io::Result<Self> {
-        validate_text_dict_bytes(raw_dict.as_slice(), count)?;
-        Ok(Self::new_lazy(raw_dict.clone(), count))
     }
 
     /// Build offset table lazily on first access.

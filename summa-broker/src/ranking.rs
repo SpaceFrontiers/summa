@@ -750,13 +750,9 @@ impl CoordinatorPlan {
             .iter()
             .map(|(list, weight): &(Vec<SearchResult>, f32)| (list.as_slice(), *weight))
             .collect();
-        let fused = summa_core::query::try_fuse_ranked_lists_chunked_borrowed(
-            &borrowed,
-            method,
-            self.combiner,
-            self.window,
-        )
-        .map_err(invalid)?;
+        let fused =
+            summa_core::query::fuse_ranked_lists(&borrowed, method, self.combiner, self.window)
+                .map_err(invalid)?;
         let mut response = crate::partition::merge_search_responses(metadata, 0, self.window)?;
         response.ranking_method = if fusion.method == proto::FusionMethod::FusionRrf as i32 {
             "global_rrf_v1"

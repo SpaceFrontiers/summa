@@ -3077,25 +3077,6 @@ impl SegmentReader {
         Ok(Some(doc))
     }
 
-    /// Prefetch term dictionary blocks for a key range
-    pub async fn prefetch_terms(
-        &self,
-        field: Field,
-        start_term: &[u8],
-        end_term: &[u8],
-    ) -> Result<()> {
-        let mut start_key = Vec::with_capacity(4 + start_term.len());
-        start_key.extend_from_slice(&field.0.to_le_bytes());
-        start_key.extend_from_slice(start_term);
-
-        let mut end_key = Vec::with_capacity(4 + end_term.len());
-        end_key.extend_from_slice(&field.0.to_le_bytes());
-        end_key.extend_from_slice(end_term);
-
-        self.term_dict.prefetch_range(&start_key, &end_key).await?;
-        Ok(())
-    }
-
     /// Check if store uses dictionary compression (incompatible with raw merging)
     pub fn store_has_dict(&self) -> bool {
         self.store.has_dict()
@@ -3119,28 +3100,6 @@ impl SegmentReader {
     /// Get all terms from this segment (for merge)
     pub async fn all_terms(&self) -> Result<Vec<(Vec<u8>, TermInfo)>> {
         self.term_dict.all_entries().await.map_err(Error::from)
-    }
-
-    /// Get all terms with parsed field and term string (for statistics aggregation)
-    ///
-    /// Returns (field, term_string, doc_freq) for each term in the dictionary.
-    /// Skips terms that aren't valid UTF-8.
-    pub async fn all_terms_with_stats(&self) -> Result<Vec<(Field, String, u32)>> {
-        let entries = self.term_dict.all_entries().await?;
-        let mut result = Vec::with_capacity(entries.len());
-
-        for (key, term_info) in entries {
-            // Key format: field_id (4 bytes little-endian) + term bytes
-            if key.len() > 4 {
-                let field_id = u32::from_le_bytes([key[0], key[1], key[2], key[3]]);
-                let term_bytes = &key[4..];
-                if let Ok(term_str) = std::str::from_utf8(term_bytes) {
-                    result.push((Field(field_id), term_str.to_string(), term_info.doc_freq()));
-                }
-            }
-        }
-
-        Ok(result)
     }
 
     /// Get streaming iterator over term dictionary (for memory-efficient merge)
@@ -4061,23 +4020,6 @@ impl SegmentReader {
         Ok(results)
     }
 
-    pub async fn search_binary_dense_vector(
-        &self,
-        field: Field,
-        query: &[u8],
-        k: usize,
-        combiner: crate::query::MultiValueCombiner,
-    ) -> Result<Vec<VectorSearchResult>> {
-        self.search_binary_dense_vector_impl(
-            field,
-            query,
-            k,
-            combiner,
-            BinarySearchOptions::default(),
-        )
-        .await
-    }
-
     pub(crate) async fn search_binary_dense_vector_with_options(
         &self,
         field: Field,
@@ -4225,20 +4167,6 @@ impl SegmentReader {
 
         let range = checked_file_range(offset, length, handle.len(), "position list")?;
         Ok(Some(self.postings.read_positions_sync(range)?))
-    }
-
-    /// Synchronous dense vector search — ANN indexes are already sync,
-    /// brute-force uses sync mmap reads.
-    pub fn search_dense_vector_sync(
-        &self,
-        field: Field,
-        query: &[f32],
-        k: usize,
-        nprobe: usize,
-        rerank_factor: f32,
-        combiner: crate::query::MultiValueCombiner,
-    ) -> Result<Vec<VectorSearchResult>> {
-        self.search_dense_vector_sync_impl(field, query, k, nprobe, rerank_factor, combiner, None)
     }
 
     #[cfg(feature = "sync")]
@@ -4459,7 +4387,7 @@ impl SegmentReader {
 
     /// Synchronous binary dense vector search (mmap/RAM only).
     ///
-    /// Mirrors [`Self::search_binary_dense_vector`] for the rayon-parallel
+    /// Mirrors [`Self::search_binary_dense_vector_with_options`] for the rayon-parallel
     /// sync scorer path used by multi-threaded runtimes.
     #[cfg(feature = "sync")]
     fn search_binary_dense_vector_sync_impl(
@@ -4761,23 +4689,6 @@ impl SegmentReader {
             results.len(),
         );
         Ok(results)
-    }
-
-    #[cfg(feature = "sync")]
-    pub fn search_binary_dense_vector_sync(
-        &self,
-        field: Field,
-        query: &[u8],
-        k: usize,
-        combiner: crate::query::MultiValueCombiner,
-    ) -> Result<Vec<VectorSearchResult>> {
-        self.search_binary_dense_vector_sync_impl(
-            field,
-            query,
-            k,
-            combiner,
-            BinarySearchOptions::default(),
-        )
     }
 
     #[cfg(feature = "sync")]

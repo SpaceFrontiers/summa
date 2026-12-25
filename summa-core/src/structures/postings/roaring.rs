@@ -885,14 +885,6 @@ impl RoaringPostingList {
         self.blocks.len()
     }
 
-    /// Get block index for a doc_id
-    pub fn block_for_doc(&self, doc_id: u32) -> Option<usize> {
-        let container_key = (doc_id >> 16) as u16;
-        self.blocks
-            .binary_search_by_key(&container_key, |b| b.container_key)
-            .ok()
-    }
-
     /// Serialize
     pub fn serialize<W: Write>(&self, writer: &mut W) -> io::Result<()> {
         self.doc_ids.serialize(writer)?;

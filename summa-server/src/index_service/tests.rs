@@ -695,3 +695,93 @@ async fn large_singleton_upsert_rpc_preserves_complete_document_and_replacement(
     server.await.unwrap().unwrap();
     registry.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn batch_and_stream_indexing_name_every_rejected_document() {
+    use crate::proto::{
+        index_service_client::IndexServiceClient, index_service_server::IndexServiceServer,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let registry = Arc::new(IndexRegistry::new(
+        root.path().to_owned(),
+        IndexConfig::default(),
+    ));
+    let mut schema = SchemaBuilder::default();
+    let id = schema.add_text_field("id", true, true);
+    schema.set_primary_key(id);
+    registry.create_index("test", schema.build()).await.unwrap();
+    registry
+        .get_writer("test")
+        .await
+        .unwrap()
+        .write()
+        .await
+        .init_primary_key_dedup()
+        .await
+        .unwrap();
+    let field = |name: &str, value: &str| FieldEntry {
+        name: name.into(),
+        value: Some(FieldValue {
+            value: Some(field_value::Value::Text(value.into())),
+        }),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(IndexServiceServer::new(IndexServiceImpl {
+                registry: registry.clone(),
+            }))
+            .serve_with_incoming(
+                tonic::codegen::tokio_stream::wrappers::TcpListenerStream::new(listener),
+            ),
+    );
+    let mut client = IndexServiceClient::connect(format!("http://{address}"))
+        .await
+        .unwrap();
+
+    let batch = client
+        .batch_index_documents(BatchIndexDocumentsRequest {
+            index_name: "test".into(),
+            documents: vec![
+                NamedDocument {
+                    fields: vec![field("unknown", "x")],
+                },
+                NamedDocument {
+                    fields: vec![field("id", "a")],
+                },
+                NamedDocument {
+                    fields: vec![field("id", "a")],
+                },
+            ],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((batch.indexed_count, batch.error_count), (1, 2));
+    assert_eq!(batch.errors[0].index, 0);
+    assert!(batch.errors[0].error.contains("'unknown' not found"));
+    assert_eq!(batch.errors[1].index, 2);
+    assert!(batch.errors[1].error.starts_with("Duplicate primary key"));
+
+    // Positions count from the start of the stream, across internal batches.
+    let documents: Vec<_> = (0..700)
+        .map(|i| IndexDocumentRequest {
+            index_name: "test".into(),
+            fields: vec![match i {
+                3 | 600 => field("unknown", "x"),
+                650 => field("id", "a"),
+                _ => field("id", &format!("s{i}")),
+            }],
+        })
+        .collect();
+    let stream = client
+        .index_documents(tonic::codegen::tokio_stream::iter(documents))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(stream.indexed_count, 697);
+    let positions: Vec<_> = stream.errors.iter().map(|error| error.index).collect();
+    assert_eq!(positions, [3, 600, 650]);
+    server.abort();
+}

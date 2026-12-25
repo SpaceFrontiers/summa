@@ -69,11 +69,6 @@ impl CoarseConfig {
         self
     }
 
-    pub fn with_max_iters(mut self, iters: usize) -> Self {
-        self.max_iters = iters;
-        self
-    }
-
     pub fn with_routing(mut self, routing: IvfRoutingMode) -> Self {
         self.routing = routing;
         self
@@ -238,53 +233,6 @@ impl CoarseCentroids {
         }
         trained.soar_config = soar_config;
         trained
-    }
-
-    /// Build a codebook around an existing leaf-centroid matrix without
-    /// running k-means.
-    ///
-    /// Benchmarks and tests use this to route over synthetic centroids of a
-    /// chosen size; production codebooks come from [`Self::train`]. Only
-    /// `Flat`/`Auto` (no router) and `Hnsw` (graph over the given leaves) are
-    /// supported: a two-level router needs trained parent cells.
-    pub fn from_leaf_centroids(
-        dim: usize,
-        centroids: Vec<f32>,
-        routing: IvfRoutingMode,
-        seed: u64,
-        index_label: &str,
-    ) -> Self {
-        assert!(dim > 0, "centroid dimension must be positive");
-        assert!(
-            !centroids.is_empty() && centroids.len().is_multiple_of(dim),
-            "centroid matrix length {} is not a non-empty multiple of dim {dim}",
-            centroids.len()
-        );
-        let num_clusters = centroids.len() / dim;
-        let routing_index = match effective_routing_mode(routing, num_clusters) {
-            IvfRoutingMode::Flat | IvfRoutingMode::Auto => None,
-            IvfRoutingMode::Hnsw => Some(FloatCentroidRouter::Hnsw(HnswRoutingGraph::build(
-                num_clusters,
-                |left, right| {
-                    let left = left as usize * dim;
-                    let right = right as usize * dim;
-                    squared_l2(&centroids[left..left + dim], &centroids[right..right + dim])
-                },
-                seed,
-                index_label,
-            ))),
-            IvfRoutingMode::TwoLevel => panic!(
-                "two-level routing needs trained parent centroids; use CoarseCentroids::train"
-            ),
-        };
-        Self {
-            num_clusters: num_clusters as u32,
-            dim,
-            centroids,
-            version: seed,
-            soar_config: None,
-            routing_index,
-        }
     }
 
     fn calibrate_selective_spill_threshold(
@@ -601,11 +549,6 @@ impl CoarseCentroids {
         graph.search(|leaf| squared_l2(vector, self.get_centroid(leaf)), k)
     }
 
-    /// Find k nearest clusters with their distances
-    pub fn find_k_nearest_with_distances(&self, vector: &[f32], k: usize) -> Vec<(u32, f32)> {
-        self.flat_k_nearest_with_distances(vector, k, <[(u32, f32)]>::to_vec)
-    }
-
     /// Assign vector with SOAR (if configured) or standard assignment
     pub fn assign(&self, vector: &[f32]) -> MultiAssignment {
         self.assign_with_routing(vector, IvfRoutingMode::Flat)
@@ -792,12 +735,6 @@ impl CoarseCentroids {
     pub fn get_centroid(&self, cluster_id: u32) -> &[f32] {
         let offset = cluster_id as usize * self.dim;
         &self.centroids[offset..offset + self.dim]
-    }
-
-    /// Compute residual vector (vector - centroid)
-    pub fn compute_residual(&self, vector: &[f32], cluster_id: u32) -> Vec<f32> {
-        let centroid = self.get_centroid(cluster_id);
-        vector.iter().zip(centroid).map(|(&v, &c)| v - c).collect()
     }
 
     /// Memory usage in bytes

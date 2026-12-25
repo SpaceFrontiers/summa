@@ -1908,7 +1908,7 @@ async fn match_max_terms_ranks_by_broker_statistics_when_supplied() {
     builder.add_text_df(body, "common".into(), 1);
     builder.add_text_df(body, "mid".into(), 500);
     builder.add_text_df(body, "rare".into(), 900);
-    let shared = builder.build(0);
+    let shared = builder.build();
     let converted = converted_match(
         &registry,
         &match_query("body", "common mid rare", 1),
@@ -2118,7 +2118,7 @@ async fn common_filter_obeys_broker_rarity() {
     builder.set_avg_field_len(field, 71.0);
     builder.add_text_df(field, "common".into(), 8);
     builder.add_text_df(field, "rare".into(), 900);
-    let stats = text_stats_to_proto(&builder.build(0), &schema);
+    let stats = text_stats_to_proto(&builder.build(), &schema);
     let answer = service
         .search(Request::new(SearchRequest {
             index_name: "match-cap".into(),
@@ -2193,7 +2193,7 @@ async fn ordinary_fusion_uses_shared_bm25_with_and_without_tracing() {
         .unwrap()
         .into_inner();
     assert_eq!(local.hits[0].address.as_ref().unwrap().doc_id, 7);
-    request.text_stats = Some(text_stats_to_proto(&builder.build(0), &schema));
+    request.text_stats = Some(text_stats_to_proto(&builder.build(), &schema));
     let plain = service
         .search(Request::new(request.clone()))
         .await

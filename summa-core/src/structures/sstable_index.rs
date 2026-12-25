@@ -757,36 +757,6 @@ impl MmapBlockIndex {
     pub fn all_addrs(&self) -> Vec<BlockAddr> {
         self.block_addrs.all()
     }
-
-    /// Decode all keys (for debugging/merging)
-    pub fn all_keys(&self) -> Vec<Vec<u8>> {
-        let mut result = Vec::with_capacity(self.num_blocks as usize);
-        let keys_data = &self.data.as_slice()[self.keys_offset..self.keys_end];
-        let mut reader = keys_data;
-        let mut current_key = Vec::new();
-
-        for _ in 0..self.num_blocks {
-            let prefix_len = match read_vint(&mut reader) {
-                Ok(v) => v as usize,
-                Err(_) => break,
-            };
-            let suffix_len = match read_vint(&mut reader) {
-                Ok(v) => v as usize,
-                Err(_) => break,
-            };
-
-            current_key.truncate(prefix_len);
-            if suffix_len > reader.len() {
-                break;
-            }
-            current_key.extend_from_slice(&reader[..suffix_len]);
-            reader = &reader[suffix_len..];
-
-            result.push(current_key.clone());
-        }
-
-        result
-    }
 }
 
 /// Unified block index that can use either FST or mmap'd raw index

@@ -58,14 +58,12 @@ const DEFAULT_COMPRESSION_LEVEL: CompressionLevel = CompressionLevel(3);
 
 /// Write block index + footer to a store file.
 ///
-/// Shared by `EagerParallelStoreWriter::finish` and `StoreMerger::finish`.
-fn write_store_index_and_footer(
+/// Shared by every store writer.
+pub(crate) fn write_store_index_and_footer(
     writer: &mut (impl Write + ?Sized),
     index: &[StoreBlockIndex],
     data_end_offset: u64,
-    dict_offset: u64,
     num_docs: u32,
-    has_dict: bool,
 ) -> io::Result<()> {
     writer.write_u32::<LittleEndian>(u32::try_from(index.len()).map_err(|_| {
         io::Error::new(
@@ -80,9 +78,10 @@ fn write_store_index_and_footer(
         writer.write_u32::<LittleEndian>(entry.num_docs)?;
     }
     writer.write_u64::<LittleEndian>(data_end_offset)?;
-    writer.write_u64::<LittleEndian>(dict_offset)?;
+    // No writer attaches a compression dictionary; the reader still takes one.
+    writer.write_u64::<LittleEndian>(0)?;
     writer.write_u32::<LittleEndian>(num_docs)?;
-    writer.write_u32::<LittleEndian>(if has_dict { 1 } else { 0 })?;
+    writer.write_u32::<LittleEndian>(0)?;
     writer.write_u32::<LittleEndian>(STORE_VERSION)?;
     writer.write_u32::<LittleEndian>(STORE_MAGIC)?;
     Ok(())
@@ -245,7 +244,6 @@ struct CompressionJob {
 #[cfg(feature = "native")]
 struct CompressionRequest {
     job: CompressionJob,
-    dict: Option<Arc<CompressionDict>>,
     compression_level: CompressionLevel,
     results: Sender<io::Result<CompressedBlock>>,
     cancelled: Arc<AtomicBool>,
@@ -291,7 +289,6 @@ impl StoreCompressionExecutor {
                         };
                         let CompressionRequest {
                             job,
-                            dict,
                             compression_level,
                             results,
                             cancelled,
@@ -305,15 +302,8 @@ impl StoreCompressionExecutor {
                         // would leave the ordered producer waiting forever for
                         // the missing sequence number.
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let compressed = if let Some(ref dict) = dict {
-                                crate::compression::compress_with_dict(
-                                    &job.data,
-                                    compression_level,
-                                    dict,
-                                )
-                            } else {
-                                crate::compression::compress(&job.data, compression_level)
-                            }?;
+                            let compressed =
+                                crate::compression::compress(&job.data, compression_level)?;
                             Ok(CompressedBlock {
                                 seq: job.seq,
                                 first_doc_id: job.first_doc_id,
@@ -395,18 +385,13 @@ struct StoreCompressionPool {
     executor: Arc<StoreCompressionExecutor>,
     results: Receiver<io::Result<CompressedBlock>>,
     result_sender: Sender<io::Result<CompressedBlock>>,
-    dict: Option<Arc<CompressionDict>>,
     compression_level: CompressionLevel,
     cancelled: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "native")]
 impl StoreCompressionPool {
-    fn new(
-        num_threads: usize,
-        dict: Option<Arc<CompressionDict>>,
-        compression_level: CompressionLevel,
-    ) -> Self {
+    fn new(num_threads: usize, compression_level: CompressionLevel) -> Self {
         // A zero-width pool can never make progress. Treat zero as the
         // conservative single-worker setting; the public configuration did
         // not historically reject zero.
@@ -417,7 +402,6 @@ impl StoreCompressionPool {
             executor: shared_store_compression_executor(num_threads),
             results: result_receiver,
             result_sender,
-            dict,
             compression_level,
             cancelled: Arc::new(AtomicBool::new(false)),
         }
@@ -435,7 +419,6 @@ impl StoreCompressionPool {
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "compression pool is closed"))?
             .send(CompressionRequest {
                 job,
-                dict: self.dict.clone(),
                 compression_level: self.compression_level,
                 results: self.result_sender.clone(),
                 cancelled: Arc::clone(&self.cancelled),
@@ -500,7 +483,6 @@ pub struct EagerParallelStoreWriter<'a> {
     block_first_doc: DocId,
     index: Vec<StoreBlockIndex>,
     current_offset: u64,
-    dict: Option<Arc<CompressionDict>>,
 }
 
 #[cfg(feature = "native")]
@@ -516,31 +498,7 @@ impl<'a> EagerParallelStoreWriter<'a> {
         num_threads: usize,
         compression_level: CompressionLevel,
     ) -> Self {
-        Self::with_optional_dict(writer, None, num_threads, compression_level)
-    }
-
-    /// Create with dictionary
-    pub fn with_dict(writer: &'a mut dyn Write, dict: CompressionDict, num_threads: usize) -> Self {
-        Self::with_dict_and_level(writer, dict, num_threads, DEFAULT_COMPRESSION_LEVEL)
-    }
-
-    /// Create with dictionary and specific compression level
-    pub fn with_dict_and_level(
-        writer: &'a mut dyn Write,
-        dict: CompressionDict,
-        num_threads: usize,
-        compression_level: CompressionLevel,
-    ) -> Self {
-        Self::with_optional_dict(writer, Some(Arc::new(dict)), num_threads, compression_level)
-    }
-
-    fn with_optional_dict(
-        writer: &'a mut dyn Write,
-        dict: Option<Arc<CompressionDict>>,
-        num_threads: usize,
-        compression_level: CompressionLevel,
-    ) -> Self {
-        let workers = StoreCompressionPool::new(num_threads, dict.clone(), compression_level);
+        let workers = StoreCompressionPool::new(num_threads, compression_level);
         // One active block plus one queued block per worker keeps the pool
         // saturated without retaining the complete compressed store.
         let max_in_flight = workers.num_threads().saturating_mul(2).max(1);
@@ -558,7 +516,6 @@ impl<'a> EagerParallelStoreWriter<'a> {
             block_first_doc: 0,
             index: Vec::new(),
             current_offset: 0,
-            dict,
         }
     }
 
@@ -699,31 +656,11 @@ impl<'a> EagerParallelStoreWriter<'a> {
         debug_assert!(self.ready_blocks.is_empty());
         self.workers.shutdown()?;
 
-        if self.index.is_empty() {
-            write_store_index_and_footer(&mut self.writer, &[], 0, 0, 0, false)?;
-            return Ok(0);
-        }
-
-        // Write dictionary if present
-        let dict_offset = if let Some(ref dict) = self.dict {
-            let offset = self.current_offset;
-            let dict_bytes = dict.as_bytes();
-            self.writer
-                .write_u32::<LittleEndian>(dict_bytes.len() as u32)?;
-            self.writer.write_all(dict_bytes)?;
-            Some(offset)
-        } else {
-            None
-        };
-
-        // Write index + footer
         write_store_index_and_footer(
             &mut self.writer,
             &self.index,
             self.current_offset,
-            dict_offset.unwrap_or(0),
             self.next_doc_id,
-            self.dict.is_some(),
         )?;
 
         Ok(self.next_doc_id)
@@ -1309,20 +1246,6 @@ impl AsyncStoreReader {
     }
 }
 
-/// Deserialize only specific fields from document bytes.
-///
-/// Skips over unwanted fields without allocating their values — just advances
-/// the reader past their length-prefixed data. For large documents with many
-/// fields (e.g., full text body), this avoids allocating/copying data that
-/// the caller doesn't need.
-pub fn deserialize_document_fields(
-    data: &[u8],
-    schema: &Schema,
-    field_ids: &[u32],
-) -> io::Result<Document> {
-    deserialize_document_inner(data, schema, Some(field_ids), None)
-}
-
 /// Deserialize all fields from document bytes.
 ///
 /// Delegates to the shared field-parsing core with no field filter.
@@ -1793,19 +1716,11 @@ impl<'a, W: Write> StoreMerger<'a, W> {
 
     /// Finish writing the merged store
     pub fn finish(self) -> io::Result<u32> {
-        let data_end_offset = self.current_offset;
-
-        // No dictionary support for merged stores (would need same dict across all sources)
-        let dict_offset = 0u64;
-
-        // Write index + footer
         write_store_index_and_footer(
             self.writer,
             &self.index,
-            data_end_offset,
-            dict_offset,
+            self.current_offset,
             self.next_doc_id,
-            false,
         )?;
 
         Ok(self.next_doc_id)

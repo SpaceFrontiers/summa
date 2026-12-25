@@ -175,7 +175,7 @@ async fn required_optional_windows_preserve_global_scores_positions_and_chunk_fa
             stats.set_avg_field_len(field, 175.0);
             stats.add_text_df(field, "alpha".into(), 9000);
             stats.add_text_df(field, "beta".into(), 103);
-            let global = Arc::new(stats.build(0));
+            let global = Arc::new(stats.build());
             for query in [
                 BooleanQuery::new()
                     .must(TermQuery::text(field, "alpha"))

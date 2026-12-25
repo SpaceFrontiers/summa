@@ -4479,14 +4479,6 @@ pub fn scores_from_hamming(
 /// Rows per stack block when converting batched distances into scores.
 const HAMMING_DISTANCE_BLOCK: usize = 64;
 
-/// Batch Hamming distances (exact bit counts) for `out.len()` rows of `db`.
-///
-/// Callers that rank by distance — coarse assignment, routing — avoid the
-/// float round-trip entirely.
-pub fn batch_hamming_distances(query: &[u8], db: &[u8], byte_len: usize, out: &mut [u32]) {
-    HammingKernel::resolve().distances(query, db, byte_len, out);
-}
-
 #[cfg(test)]
 mod tests {
 

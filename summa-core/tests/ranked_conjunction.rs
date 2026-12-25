@@ -35,7 +35,7 @@ async fn boolean_grouping_preserves_explicit_per_term_statistics() {
         stats.set_text_corpus_size(field, 10000);
         stats.set_avg_field_len(field, average);
         stats.add_text_df(field, name.into(), df);
-        TermQuery::with_global_stats(field, name, Arc::new(stats.build(0)))
+        TermQuery::with_global_stats(field, name, Arc::new(stats.build()))
     };
     let alpha = term("alpha", 600.0, 7);
     for beta in [term("beta", 3.0, 9000), TermQuery::text(field, "beta")] {

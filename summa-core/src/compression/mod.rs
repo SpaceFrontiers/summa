@@ -1,7 +1,6 @@
 //! Compression using Zstd with dictionary support
 //!
-//! For static indexes, we use maximum compression (level 22) and trained
-//! dictionaries for optimal compression ratios.
+//! Static indexes use maximum compression (level 22).
 //!
 //! # Usage
 //!
@@ -16,6 +15,6 @@
 mod zstd;
 
 pub use self::zstd::{
-    CompressionDict, CompressionLevel, compress, compress_with_dict, decompress,
-    decompress_limited, decompress_with_dict, decompress_with_dict_limited,
+    CompressionDict, CompressionLevel, compress, decompress, decompress_limited,
+    decompress_with_dict, decompress_with_dict_limited,
 };

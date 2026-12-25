@@ -63,10 +63,6 @@ pub use directories::{
     SliceCacheStats, SliceCachingDirectory,
 };
 
-/// Default directory type for native builds - uses memory-mapped files for efficient access
-#[cfg(feature = "native")]
-pub type DefaultDirectory = MmapDirectory;
-
 // Re-exports from segment
 pub use segment::{AsyncStoreReader, FieldStats, SegmentId, SegmentMeta, SegmentReader};
 #[cfg(any(feature = "native", feature = "wasm"))]
@@ -108,7 +104,6 @@ pub use merge::SegmentManager;
 pub use merge::{MergeCandidate, MergePolicy, NoMergePolicy, SegmentInfo, TieredMergePolicy};
 
 pub type DocId = u32;
-pub type TermFreq = u32;
 pub type Score = f32;
 
 /// Format a byte count with IEC binary units.

@@ -45,18 +45,6 @@ pub struct CompressionDict {
 }
 
 impl CompressionDict {
-    /// Train a dictionary from sample data
-    ///
-    /// For best results, provide many small samples (e.g., serialized documents)
-    /// The dictionary size should typically be 16KB-112KB
-    pub fn train(samples: &[&[u8]], dict_size: usize) -> io::Result<Self> {
-        let raw_dict = zstd::dict::from_samples(samples, dict_size).map_err(io::Error::other)?;
-        Ok(Self {
-            raw_dict: crate::directories::OwnedBytes::new(raw_dict),
-            cache_id: NEXT_DICTIONARY_ID.fetch_add(1, Ordering::Relaxed),
-        })
-    }
-
     /// Create dictionary from raw bytes (for loading saved dictionaries)
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self {
@@ -117,37 +105,15 @@ pub fn compress(data: &[u8], level: CompressionLevel) -> io::Result<Vec<u8>> {
     })
 }
 
-/// Compress data using Zstd with a trained dictionary
-///
-/// Caches the dictionary compressor in a thread-local, keyed by dictionary
-/// pointer + compression level. Only rebuilt when dict or level changes.
+/// Compress with a dictionary. No writer does; tests of the reader do.
+#[cfg(test)]
 pub fn compress_with_dict(
     data: &[u8],
     level: CompressionLevel,
     dict: &CompressionDict,
 ) -> io::Result<Vec<u8>> {
-    thread_local! {
-        static DICT_CMP: std::cell::RefCell<Option<(u64, i32, zstd::bulk::Compressor<'static>)>> =
-            const { std::cell::RefCell::new(None) };
-    }
-    let dict_key = dict.cache_id();
-
-    DICT_CMP.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot
-            .as_ref()
-            .is_none_or(|(k, l, _)| *k != dict_key || *l != level.0)
-        {
-            let cmp = zstd::bulk::Compressor::with_dictionary(level.0, dict.as_bytes())
-                .map_err(io::Error::other)?;
-            *slot = Some((dict_key, level.0, cmp));
-        }
-        slot.as_mut()
-            .unwrap()
-            .2
-            .compress(data)
-            .map_err(io::Error::other)
-    })
+    zstd::bulk::Compressor::with_dictionary(level.0, dict.as_bytes())
+        .and_then(|mut compressor| compressor.compress(data))
 }
 
 /// Capacity hint for bulk decompressor (covers typical 256KB store blocks).

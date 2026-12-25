@@ -86,18 +86,12 @@ pub(super) fn build_store_streaming_from_buffer(
     writer: &mut dyn Write,
     expected_docs: u32,
 ) -> Result<()> {
+    use crate::segment::store::{STORE_BLOCK_SIZE, StoreBlockIndex, write_store_index_and_footer};
     use byteorder::{LittleEndian, WriteBytesExt};
 
-    let block_size = crate::segment::store::STORE_BLOCK_SIZE;
+    let block_size = STORE_BLOCK_SIZE;
 
-    struct BlockIndex {
-        first_doc_id: u32,
-        offset: u64,
-        length: u32,
-        num_docs: u32,
-    }
-
-    let mut index: Vec<BlockIndex> = Vec::new();
+    let mut index: Vec<StoreBlockIndex> = Vec::new();
     let mut current_offset = 0u64;
     let mut next_doc_id: u32 = 0;
     let mut block_first_doc: u32 = 0;
@@ -127,7 +121,7 @@ pub(super) fn build_store_streaming_from_buffer(
         if block_buffer.len() >= block_size {
             let compressed = crate::compression::compress(&block_buffer, compression_level)?;
             writer.write_all(&compressed)?;
-            index.push(BlockIndex {
+            index.push(StoreBlockIndex {
                 first_doc_id: block_first_doc,
                 offset: current_offset,
                 length: compressed.len() as u32,
@@ -143,7 +137,7 @@ pub(super) fn build_store_streaming_from_buffer(
     if !block_buffer.is_empty() {
         let compressed = crate::compression::compress(&block_buffer, compression_level)?;
         writer.write_all(&compressed)?;
-        index.push(BlockIndex {
+        index.push(StoreBlockIndex {
             first_doc_id: block_first_doc,
             offset: current_offset,
             length: compressed.len() as u32,
@@ -152,21 +146,7 @@ pub(super) fn build_store_streaming_from_buffer(
         current_offset += compressed.len() as u64;
     }
 
-    // Write store index + footer (same format as EagerParallelStoreWriter)
-    let data_end_offset = current_offset;
-    writer.write_u32::<LittleEndian>(index.len() as u32)?;
-    for entry in &index {
-        writer.write_u32::<LittleEndian>(entry.first_doc_id)?;
-        writer.write_u64::<LittleEndian>(entry.offset)?;
-        writer.write_u32::<LittleEndian>(entry.length)?;
-        writer.write_u32::<LittleEndian>(entry.num_docs)?;
-    }
-    writer.write_u64::<LittleEndian>(data_end_offset)?;
-    writer.write_u64::<LittleEndian>(0)?; // dict_offset
-    writer.write_u32::<LittleEndian>(next_doc_id)?;
-    writer.write_u32::<LittleEndian>(0)?; // has_dict = false
-    writer.write_u32::<LittleEndian>(3)?; // STORE_VERSION
-    writer.write_u32::<LittleEndian>(0x53544F52)?; // STORE_MAGIC
+    write_store_index_and_footer(writer, &index, current_offset, next_doc_id)?;
 
     if next_doc_id != expected_docs {
         return Err(crate::Error::Io(std::io::Error::new(

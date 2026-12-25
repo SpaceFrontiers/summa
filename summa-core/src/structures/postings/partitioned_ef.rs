@@ -976,34 +976,6 @@ impl PartitionedEFPostingList {
             current_block: 0,
         }
     }
-
-    /// Get compression ratio compared to standard EF
-    pub fn compression_info(&self) -> (usize, usize) {
-        let pef_size = self.doc_ids.size_bytes();
-        // Estimate standard EF size
-        let n = self.len() as usize;
-        let max_val = if let Some(last_block) = self.blocks.last() {
-            last_block.last_doc_id
-        } else {
-            0
-        };
-        let ef_size = if n > 0 {
-            let l = if n <= 1 {
-                0
-            } else {
-                let ratio = (max_val as usize + 1) / n;
-                if ratio <= 1 {
-                    0
-                } else {
-                    (usize::BITS - ratio.leading_zeros()) as usize
-                }
-            };
-            (n * l + 2 * n).div_ceil(8) + 16
-        } else {
-            0
-        };
-        (pef_size, ef_size)
-    }
 }
 
 /// Iterator over Partitioned EF posting list

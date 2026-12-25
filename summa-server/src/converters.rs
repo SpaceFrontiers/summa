@@ -1668,7 +1668,7 @@ pub fn text_stats_from_proto(
             }
         }
     }
-    builder.build(0)
+    builder.build()
 }
 
 #[cfg(test)]
@@ -1820,7 +1820,7 @@ mod tests {
         builder.set_text_corpus_size(title, 1_000);
         builder.set_avg_field_len(title, 6.0);
         builder.add_text_df(title, "needle".to_string(), 3);
-        let stats = builder.build(0);
+        let stats = builder.build();
 
         let wire = text_stats_to_proto(&stats, &schema);
         assert_eq!(wire.total_docs, 1_000);

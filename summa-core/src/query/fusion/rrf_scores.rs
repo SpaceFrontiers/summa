@@ -233,7 +233,7 @@ mod tests {
             MultiValueCombiner::WeightedTopK { k: 5, decay: 0.7 },
         ] {
             for k in [0.0, 60.0] {
-                let fused = super::super::try_fuse_ranked_lists_chunked_borrowed(
+                let fused = super::super::fuse_ranked_lists(
                     &borrowed,
                     FusionMethod::Rrf { k },
                     combiner,

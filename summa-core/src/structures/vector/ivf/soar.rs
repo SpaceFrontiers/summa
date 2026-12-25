@@ -44,14 +44,6 @@ impl SoarConfig {
         Self::default()
     }
 
-    /// Create SOAR config with specified number of secondary assignments
-    pub fn with_secondary(num_secondary: usize) -> Self {
-        Self {
-            num_secondary: num_secondary.min(1),
-            ..Default::default()
-        }
-    }
-
     /// Enable/disable selective spilling
     pub fn selective(mut self, enabled: bool) -> Self {
         self.selective = enabled;
@@ -164,11 +156,6 @@ impl SoarStats {
         } else {
             self.total_assignments as f32 / self.total_vectors as f32
         }
-    }
-
-    /// Storage overhead factor (1.0 = no overhead, 2.0 = 2x storage)
-    pub fn storage_factor(&self) -> f32 {
-        self.avg_assignments()
     }
 }
 

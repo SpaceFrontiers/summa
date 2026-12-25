@@ -268,10 +268,6 @@ impl SegmentId {
         Self((timestamp_ms << 80) | random_bits)
     }
 
-    pub fn from_u128(id: u128) -> Self {
-        Self(id)
-    }
-
     /// Create from hex string (32 chars)
     pub fn from_hex(s: &str) -> Option<Self> {
         u128::from_str_radix(s, 16).ok().map(Self)
