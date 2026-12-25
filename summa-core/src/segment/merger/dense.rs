@@ -46,7 +46,7 @@ pub(crate) enum AnnWriteMode {
     /// Vector-generation rewrite: rebuild payloads from flat vectors against
     /// the explicitly supplied new global artifacts.
     Rebuild,
-    /// Standalone reorder: coalesce fragmented binary clusters without retraining.
+    /// Standalone reorder: coalesce fragmented clusters without retraining.
     Reorder,
 }
 
@@ -301,20 +301,21 @@ impl SegmentMerger {
             let entry = self.schema.get_field_entry(field).unwrap();
             let config = entry.dense_vector_config.as_ref();
             let binary = entry.field_type == FieldType::BinaryDenseVector;
-            if binary && ann_mode == AnnWriteMode::Reorder {
+            if ann_mode == AnnWriteMode::Reorder {
                 // Standalone reorder is an explicitly budgeted pass; keep its
                 // coalescing directories inside that budget.
                 let mut budget = self.bp_memory_budget;
                 for segment in segments {
                     if let Some(
                         crate::segment::VectorIndex::BinaryIvf(index)
-                        | crate::segment::VectorIndex::ScannBinary(index),
+                        | crate::segment::VectorIndex::ScannBinary(index)
+                        | crate::segment::VectorIndex::IvfTq { index, .. },
                     ) = segment.vector_indexes().get(&field.0)
                     {
                         budget = budget
-                            .checked_sub(index.get().binary_compaction_scratch_bytes()?)
+                            .checked_sub(index.get().compaction_scratch_bytes()?)
                             .ok_or_else(|| {
-                                crate::Error::Schema("binary reorder exceeds scratch budget".into())
+                                crate::Error::Schema("ANN reorder exceeds scratch budget".into())
                             })?;
                     }
                 }
@@ -1112,18 +1113,32 @@ impl SegmentMerger {
             return Ok(None);
         }
         let data_offset = writer.offset();
+        // Joining a leaf's runs repacks blocks: nothing is assigned, trained
+        // or quantized again.
+        let fragmentation = crate::segment::ann_disk::predicted_merge_fragmentation(&sources);
+        let coalesce = fragmentation > 1.0 + 1e-9;
+        let action = if coalesce { "coalesced" } else { "copied" };
         let result = super::block_in_place_if_multithread(|| {
-            crate::segment::ann_disk::write_merged_ann_cancellable(
-                &sources,
-                writer,
-                self.cancellation.as_deref(),
-            )
+            if coalesce {
+                crate::segment::ann_disk::write_compacted_ann_cancellable(
+                    &sources,
+                    writer,
+                    self.cancellation.as_deref(),
+                    None,
+                )
+            } else {
+                crate::segment::ann_disk::write_merged_ann_cancellable(
+                    &sources,
+                    writer,
+                    self.cancellation.as_deref(),
+                )
+            }
         });
         self.ensure_not_cancelled()?;
         result.map_err(crate::Error::Io)?;
         let data_size = writer.offset() - data_offset;
         log::debug!(
-            "[merge_vectors] index={} field {}: copied {} compatible IVF-TQ run source(s), {} bytes",
+            "[merge_vectors] index={} field {}: {action} {} compatible IVF-TQ run source(s), {} bytes (source fragmentation {fragmentation:.1})",
             self.schema.index_label(),
             field.0,
             sources.len(),

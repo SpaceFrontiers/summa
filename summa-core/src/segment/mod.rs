@@ -12,6 +12,8 @@ pub use ann_disk::AnnHealth;
 pub use ann_disk::prefix_cache::BinaryPrefixCacheStats;
 #[cfg(feature = "native")]
 pub(crate) use ann_disk::prefix_cache::PrefixCacheBudget;
+#[cfg(test)]
+pub(crate) use ann_disk::write_merged_ann;
 pub(crate) mod bmp_adaptive;
 pub(crate) mod bmp_forward;
 pub(crate) mod bmp_grid;

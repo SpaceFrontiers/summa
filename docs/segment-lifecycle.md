@@ -246,7 +246,7 @@ runtime, on both successful and failed maintenance. See
 
 ## Background maintenance eligibility
 
-The background optimizer must consider binary IVF/ScaNN fields independently of
+The background optimizer must consider binary IVF/ScaNN and IVF-TQ fields independently of
 the `reorder` schema attribute. Ordinary merges coalesce overlapping encoded runs
 themselves; segments that are still fragmented (for example, from earlier
 versions) are coalesced by standalone maintenance through the same dense writer.
@@ -265,7 +265,7 @@ and limit consecutive stalls, allowing productive work beyond the total-pass
 threshold. Seismic debt is not hidden by an exhausted BMP scheduling limit.
 Zero debt clears the Seismic counters. Normal merge copies encoded runs.
 
-Candidate selection reads persisted debt only: binary ANN fragmentation and
+Candidate selection reads persisted debt only: ANN run fragmentation and
 Seismic pending terms. Fresh vector-only segments with no debt do not publish
 a replacement merely because their schema supports maintenance. Text fields
 that request BP retain their first-pass scheduling. Coalesced ANN outputs clear

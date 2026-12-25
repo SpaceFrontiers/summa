@@ -2341,6 +2341,7 @@ impl<D: DirectoryWriter + 'static> SegmentManager<D> {
                     index,
                     crate::segment::VectorIndex::BinaryIvf(_)
                         | crate::segment::VectorIndex::ScannBinary(_)
+                        | crate::segment::VectorIndex::IvfTq { .. }
                 ) && output_reader
                     .ann_health(crate::dsl::Field(field))
                     .is_some_and(|health| health.fragmentation() > 1.0)

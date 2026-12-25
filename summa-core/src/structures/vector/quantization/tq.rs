@@ -1496,20 +1496,20 @@ impl TqFlatBuilder {
     }
 }
 
-/// Repack selected rows without changing any scale, gamma, or nibble.
+/// Repack selected rows without changing any scale, gamma, or nibble. A row
+/// is named by its run's codes column and its place in that run.
 #[cfg(feature = "native")]
-pub(crate) fn tq_repack_rows(
-    codes: &[u8],
+pub(crate) fn tq_repack_rows<'a>(
     code_size: usize,
     ivf: bool,
-    rows: impl Iterator<Item = usize>,
+    rows: impl Iterator<Item = (&'a [u8], usize)>,
     writer: &mut (impl std::io::Write + ?Sized),
 ) -> std::io::Result<usize> {
     let dim = code_size * 2;
     let header = if ivf { 128 } else { 64 };
     let block_bytes = TQ_BLOCK_LANES * code_size + header;
     let mut rows = rows;
-    let mut selected = [0usize; TQ_BLOCK_LANES];
+    let mut selected = [(&[][..], 0usize); TQ_BLOCK_LANES];
     let mut values = vec![0u8; dim * TQ_BLOCK_LANES];
     let mut scales = [0.0; TQ_BLOCK_LANES];
     let mut gammas = [0.0; TQ_BLOCK_LANES];
@@ -1528,10 +1528,13 @@ pub(crate) fn tq_repack_rows(
             break;
         }
         if count == TQ_BLOCK_LANES
-            && selected[0].is_multiple_of(TQ_BLOCK_LANES)
-            && selected.windows(2).all(|pair| pair[1] == pair[0] + 1)
+            && selected[0].1.is_multiple_of(TQ_BLOCK_LANES)
+            && selected
+                .windows(2)
+                .all(|pair| std::ptr::eq(pair[0].0, pair[1].0) && pair[1].1 == pair[0].1 + 1)
         {
-            let at = selected[0] / TQ_BLOCK_LANES * block_bytes;
+            let (codes, first) = selected[0];
+            let at = first / TQ_BLOCK_LANES * block_bytes;
             let block = codes
                 .get(at..at + block_bytes)
                 .ok_or_else(|| std::io::Error::other("TQ compacted block is out of bounds"))?;
@@ -1539,7 +1542,7 @@ pub(crate) fn tq_repack_rows(
             bytes += block.len();
             continue;
         }
-        for (target, &row) in selected[..count].iter().enumerate() {
+        for (target, &(codes, row)) in selected[..count].iter().enumerate() {
             let at = row / TQ_BLOCK_LANES * block_bytes;
             let lane = row % TQ_BLOCK_LANES;
             let block = codes
