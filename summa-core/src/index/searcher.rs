@@ -966,8 +966,8 @@ impl<D: Directory + 'static> Searcher<D> {
             .await
     }
 
-    /// [`Self::search_with_count_budgeted`] with externally supplied text
-    /// statistics.
+    /// [`Self::search_with_count`] with a deadline and externally supplied
+    /// text statistics. The flag tells whether the deadline cut it short.
     pub async fn search_with_count_budgeted_stats(
         &self,
         query: &dyn crate::query::Query,

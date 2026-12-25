@@ -4387,7 +4387,7 @@ impl SegmentReader {
 
     /// Synchronous binary dense vector search (mmap/RAM only).
     ///
-    /// Mirrors [`Self::search_binary_dense_vector`] for the rayon-parallel
+    /// Mirrors [`Self::search_binary_dense_vector_with_options`] for the rayon-parallel
     /// sync scorer path used by multi-threaded runtimes.
     #[cfg(feature = "sync")]
     fn search_binary_dense_vector_sync_impl(
