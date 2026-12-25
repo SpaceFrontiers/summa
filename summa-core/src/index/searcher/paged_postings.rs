@@ -347,7 +347,10 @@ impl SegmentReader {
 }
 
 impl<D: Directory + 'static> Searcher<D> {
-    pub(super) async fn ranked_prefix(
+    /// A first page read from a single sealed segment without opening whole
+    /// posting lists: the stored best documents of one term, or a ranking by
+    /// impact. `None` when neither applies and the ordinary search must run.
+    pub(super) async fn sealed_page(
         &self,
         query: &dyn crate::query::Query,
         limit: usize,
@@ -364,6 +367,48 @@ impl<D: Directory + 'static> Searcher<D> {
         {
             return Ok(None);
         }
+        let mut hits = match self.stored_ranks(reader, query).await? {
+            Some(ranks) => ranks,
+            None => {
+                let rank = || crate::query::impact::rank(reader, query, offset + limit);
+                #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
+                let hits = match &self.norms {
+                    Some(norms) => norms.score(rank).await?,
+                    None => rank().await?,
+                };
+                #[cfg(not(any(target_arch = "wasm32", feature = "native-remote")))]
+                let hits = rank().await?;
+                let Some(hits) = hits else {
+                    return Ok(None);
+                };
+                hits.into_iter()
+                    .map(|hit| (hit.doc_id, hit.score))
+                    .collect()
+            }
+        };
+        hits.truncate(offset + limit);
+        let hits: Vec<_> = hits
+            .into_iter()
+            .skip(offset)
+            .map(|(doc, score)| SearchHit {
+                address: DocAddress::new(reader.meta().id, doc),
+                score,
+                matched_fields: Vec::new(),
+            })
+            .collect();
+        Ok(Some(SearchResponse {
+            total_hits: hits.len() as u32,
+            hits,
+        }))
+    }
+
+    /// The best [`LIMIT`] documents stored behind a frequent term's postings,
+    /// when `query` is that one term.
+    async fn stored_ranks(
+        &self,
+        reader: &SegmentReader,
+        query: &dyn crate::query::Query,
+    ) -> Result<Option<Vec<(u32, f32)>>> {
         let Some((field, key)) = self.parsed_page_key(query) else {
             return Ok(None);
         };
@@ -379,31 +424,22 @@ impl<D: Directory + 'static> Searcher<D> {
         else {
             return Ok(None);
         };
-        let mut hits: Vec<SearchHit> = Vec::with_capacity(LIMIT);
+        let mut hits: Vec<(u32, f32)> = Vec::with_capacity(LIMIT);
         for chunk in raw[CHECK..].chunks_exact(8) {
             let doc = u32::from_le_bytes(chunk[..4].try_into().unwrap());
             let score = f32::from_le_bytes(chunk[4..].try_into().unwrap());
             if doc >= reader.num_docs()
                 || !score.is_finite()
-                || hits.iter().any(|hit| hit.address.doc_id == doc)
-                || hits.last().is_some_and(|hit| {
-                    hit.score < score || (hit.score == score && hit.address.doc_id >= doc)
+                || hits.iter().any(|&(found, _)| found == doc)
+                || hits.last().is_some_and(|&(last, lowest)| {
+                    lowest < score || (lowest == score && last >= doc)
                 })
             {
                 return Err(invalid());
             }
-            hits.push(SearchHit {
-                address: DocAddress::new(reader.meta().id, doc),
-                score,
-                matched_fields: Vec::new(),
-            });
+            hits.push((doc, score));
         }
-        hits.truncate(offset + limit);
-        hits.drain(..offset);
-        Ok(Some(SearchResponse {
-            total_hits: hits.len() as u32,
-            hits,
-        }))
+        Ok(Some(hits))
     }
 }
 

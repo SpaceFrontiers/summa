@@ -114,7 +114,7 @@ singletons and may change addresses and BM25 scores. Index info exposes
 
 `search(indexName, request)` accepts a typed `SearchRequest`. Its `query` selects
 one variant: `term`, `match`, `phrase`, `boolean`, `sparseVector`, `denseVector`,
-`binaryDenseVector`, `boost`, `range`, `prefix`, `all`, or `fusion`.
+`binaryDenseVector`, `maxSim`, `boost`, `range`, `prefix`, `all`, or `fusion`.
 See [client types](src/types.ts) and the [protocol](../summa-proto/summa.proto).
 
 ```typescript

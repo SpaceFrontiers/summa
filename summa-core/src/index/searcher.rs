@@ -1995,39 +1995,8 @@ impl<D: Directory + 'static> Searcher<D> {
             .parse(query_str)
             .map_err(crate::error::Error::Query)?;
 
-        if let Some(response) = self.ranked_prefix(query.as_ref(), limit, offset).await? {
+        if let Some(response) = self.sealed_page(query.as_ref(), limit, offset).await? {
             return Ok(response);
-        }
-        if let [reader] = self.segment_readers()
-            && reader.has_lazy_postings()
-            && reader.num_live_docs() == reader.num_docs()
-            && limit > 0
-            && offset.saturating_add(limit) <= 20
-            && let Some(hits) = {
-                let rank = || crate::query::impact::rank(reader, query.as_ref(), limit + offset);
-                #[cfg(any(target_arch = "wasm32", feature = "native-remote"))]
-                let hits = match &self.norms {
-                    Some(norms) => norms.score(rank).await?,
-                    None => rank().await?,
-                };
-                #[cfg(not(any(target_arch = "wasm32", feature = "native-remote")))]
-                let hits = rank().await?;
-                hits
-            }
-        {
-            let hits: Vec<_> = hits
-                .into_iter()
-                .skip(offset)
-                .map(|hit| crate::query::SearchHit {
-                    address: crate::query::DocAddress::new(reader.meta().id, hit.doc_id),
-                    score: hit.score,
-                    matched_fields: Vec::new(),
-                })
-                .collect();
-            return Ok(crate::query::SearchResponse {
-                total_hits: hits.len() as u32,
-                hits,
-            });
         }
         let (results, _total_seen) = self
             .search_internal(query.as_ref(), limit, offset, false)

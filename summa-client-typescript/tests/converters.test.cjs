@@ -114,7 +114,8 @@ test("named scoring branches retain scopes, eligibility and omission of RRF weig
   const { ScoreScope } = require("../dist/generated/summa.js");
   const result = buildQuery({ fusion: {
     queries: [{ name: "body", scope: "chunk", query: { match: { field: "body", text: "hemoglobin" } } },
-              { name: "title", scope: "document", scoreOnly: true, query: { match: { field: "title", text: "hemoglobin" } } }],
+              { name: "title", scope: "document", scoreOnly: true, query: { match: { field: "title", text: "hemoglobin" } } },
+              { name: "late", scope: "document", scoreOnly: true, scoreDepth: 5, query: { maxSim: { field: "late", vectors: [1, 0.5] } } }],
     candidateDepth: 42,
     filters: [{ phrase: { field: "body", text: "red blood cells" } }],
   } }).fusion;
@@ -123,6 +124,9 @@ test("named scoring branches retain scopes, eligibility and omission of RRF weig
   assert.equal(result.queries[0].scope, ScoreScope.SCORE_SCOPE_CHUNK);
   assert.equal(result.queries[1].scope, ScoreScope.SCORE_SCOPE_DOCUMENT);
   assert.equal(result.queries[1].scoreOnly, true);
+  assert.equal(result.queries[1].scoreDepth, 0);
+  assert.equal(result.queries[2].scoreDepth, 5);
+  assert.deepEqual(result.queries[2].query.maxSim, { field: "late", vectors: [1, 0.5] });
   assert.equal(result.filters[0].phrase.text, "red blood cells");
   assert.equal(result.candidateDepth, 42);
 });

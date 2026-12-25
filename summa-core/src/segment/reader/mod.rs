@@ -2823,8 +2823,22 @@ impl SegmentReader {
         !self.postings.file().is_sync()
     }
 
-    pub(crate) fn has_paged_terms(&self) -> bool {
-        self.term_dict.has_paged_routing()
+    /// Dictionary lookups worth polling together. A paged directory lets a
+    /// range transport batch their fences and blocks. A flat one may belong to
+    /// an ordinary index, where the first term can make the others needless.
+    pub(crate) fn term_lookup_width(&self) -> usize {
+        if self.term_dict.has_paged_routing() {
+            FileHandle::MAX_BATCH_CONCURRENCY
+        } else {
+            1
+        }
+    }
+
+    fn text_key(field: Field, term: &[u8]) -> Vec<u8> {
+        let mut key = Vec::with_capacity(4 + term.len());
+        key.extend_from_slice(&field.0.to_le_bytes());
+        key.extend_from_slice(term);
+        key
     }
 
     pub(crate) async fn text_term_info(
@@ -2832,10 +2846,7 @@ impl SegmentReader {
         field: Field,
         term: &[u8],
     ) -> Result<Option<TermInfo>> {
-        let mut key = Vec::with_capacity(4 + term.len());
-        key.extend_from_slice(&field.0.to_le_bytes());
-        key.extend_from_slice(term);
-        Ok(self.term_dict.get(&key).await?)
+        Ok(self.term_dict.get(&Self::text_key(field, term)).await?)
     }
 
     /// Get posting list for a term (async - loads on demand)
@@ -4105,40 +4116,27 @@ impl SegmentReader {
         field: Field,
         term: &[u8],
     ) -> Result<Option<crate::structures::TermPositions>> {
-        self.positions_for_candidates(field, term, &[]).await
+        match self.text_term_info(field, term).await? {
+            Some(info) => self.read_term_positions(&info, &[]).await,
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn has_lazy_positions(&self) -> bool {
         self.postings.positions_file().is_some_and(|h| !h.is_sync())
     }
 
-    pub(crate) async fn positions_for_candidates(
+    /// Positions of a term already found in the dictionary. Nonempty `spans`
+    /// (cursor and frequency, ascending) allow a partial read of just those.
+    pub(crate) async fn read_term_positions(
         &self,
-        field: Field,
-        term: &[u8],
+        info: &TermInfo,
         spans: &[(u64, u32)],
     ) -> Result<Option<crate::structures::TermPositions>> {
-        // Get positions handle
-        let handle = match self.postings.positions_file() {
-            Some(h) => h,
-            None => return Ok(None),
-        };
-
-        // Build key: field_id + term
-        let mut key = Vec::with_capacity(4 + term.len());
-        key.extend_from_slice(&field.0.to_le_bytes());
-        key.extend_from_slice(term);
-
-        // Look up term in dictionary to get TermInfo with position offset
-        let term_info = match self.term_dict.get(&key).await? {
-            Some(info) => info,
-            None => return Ok(None),
-        };
-
-        // Get position offset from TermInfo
-        let (offset, length) = match term_info.position_info() {
-            Some((o, l)) => (o, l),
-            None => return Ok(None),
+        let (Some(handle), Some((offset, length))) =
+            (self.postings.positions_file(), info.position_info())
+        else {
+            return Ok(None);
         };
 
         // Read the position data only after validating untrusted offsets from
@@ -4174,29 +4172,21 @@ impl SegmentReader {
     /// Document frequency of a text term from the term dictionary alone (no
     /// posting bytes are read). 0 when the term is absent.
     pub fn text_doc_freq_sync(&self, field: Field, term: &[u8]) -> Result<u32> {
-        let mut key = Vec::with_capacity(4 + term.len());
-        key.extend_from_slice(&field.0.to_le_bytes());
-        key.extend_from_slice(term);
         Ok(self
-            .term_dict
-            .get_sync(&key)?
+            .text_term_info_sync(field, term)?
             .map_or(0, |info| info.doc_freq()))
+    }
+
+    fn text_term_info_sync(&self, field: Field, term: &[u8]) -> Result<Option<TermInfo>> {
+        Ok(self.term_dict.get_sync(&Self::text_key(field, term))?)
     }
 
     /// Synchronous posting list lookup — requires Inline (mmap/RAM) file handles.
     pub fn get_postings_sync(&self, field: Field, term: &[u8]) -> Result<Option<BlockPostingList>> {
-        // Build key: field_id + term
-        let mut key = Vec::with_capacity(4 + term.len());
-        key.extend_from_slice(&field.0.to_le_bytes());
-        key.extend_from_slice(term);
-
-        // Look up in term dictionary (sync)
-        let term_info = match self.term_dict.get_sync(&key)? {
-            Some(info) => info,
-            None => return Ok(None),
-        };
-
-        self.read_text_postings_sync(field, &term_info).map(Some)
+        match self.text_term_info_sync(field, term)? {
+            Some(info) => self.read_text_postings_sync(field, &info).map(Some),
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn read_text_postings_sync(
@@ -4226,20 +4216,11 @@ impl SegmentReader {
             None => return Ok(None),
         };
 
-        // Build key: field_id + term
-        let mut key = Vec::with_capacity(4 + term.len());
-        key.extend_from_slice(&field.0.to_le_bytes());
-        key.extend_from_slice(term);
-
-        // Look up term in dictionary (sync)
-        let term_info = match self.term_dict.get_sync(&key)? {
-            Some(info) => info,
-            None => return Ok(None),
-        };
-
-        let (offset, length) = match term_info.position_info() {
-            Some((o, l)) => (o, l),
-            None => return Ok(None),
+        let Some((offset, length)) = self
+            .text_term_info_sync(field, term)?
+            .and_then(|info| info.position_info())
+        else {
+            return Ok(None);
         };
 
         let range = checked_file_range(offset, length, handle.len(), "position list")?;

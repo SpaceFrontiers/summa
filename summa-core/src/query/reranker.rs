@@ -12,6 +12,10 @@
 mod maxsim;
 
 pub use maxsim::MAX_MAXSIM_QUERY_VECTORS;
+pub(crate) use maxsim::{
+    MaxSimBudget, score_documents as score_maxsim_documents,
+    validate_vectors as validate_maxsim_vectors,
+};
 
 use futures::{StreamExt, TryStreamExt};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -39,7 +43,7 @@ const MAX_CONCURRENT_RERANK_SEGMENTS: usize = 8;
 enum RerankerKind {
     Dense,
     Binary,
-    MaxSim { dim: usize },
+    MaxSim,
 }
 
 fn validate_reranker_config<D: crate::directories::Directory + 'static>(
@@ -118,21 +122,7 @@ fn validate_reranker_config<D: crate::directories::Directory + 'static>(
     })?;
     let maxsim = !config.maxsim_vectors.is_empty();
     if maxsim {
-        let values = config.maxsim_vectors.len();
-        if field_config.dim == 0 || !values.is_multiple_of(field_config.dim) {
-            return Err(crate::Error::Query(format!(
-                "reranker maxsim_vectors hold {values} values, not a multiple of field '{}' \
-                 dimension {}",
-                entry.name, field_config.dim
-            )));
-        }
-        let rows = values / field_config.dim;
-        if rows > MAX_MAXSIM_QUERY_VECTORS {
-            return Err(crate::Error::Query(format!(
-                "reranker maxsim_vectors hold {rows} vectors; at most {MAX_MAXSIM_QUERY_VECTORS} \
-                 are allowed"
-            )));
-        }
+        validate_maxsim_vectors(entry, &config.maxsim_vectors)?;
         if config.matryoshka_dims.is_some() {
             return Err(crate::Error::Query(
                 "reranker matryoshka_dims is not supported with maxsim_vectors".to_string(),
@@ -149,7 +139,6 @@ fn validate_reranker_config<D: crate::directories::Directory + 'static>(
     if let Some((index, value)) = config
         .vector
         .iter()
-        .chain(&config.maxsim_vectors)
         .enumerate()
         .find(|(_, value)| !value.is_finite())
     {
@@ -172,9 +161,7 @@ fn validate_reranker_config<D: crate::directories::Directory + 'static>(
         )));
     }
     Ok(if maxsim {
-        RerankerKind::MaxSim {
-            dim: field_config.dim,
-        }
+        RerankerKind::MaxSim
     } else {
         RerankerKind::Dense
     })
@@ -505,8 +492,8 @@ pub async fn rerank<D: crate::directories::Directory + 'static>(
         RerankerKind::Binary => {
             return rerank_binary(searcher, candidates, config, final_limit).await;
         }
-        RerankerKind::MaxSim { dim } => {
-            return maxsim::rerank_maxsim(searcher, candidates, config, dim, final_limit).await;
+        RerankerKind::MaxSim => {
+            return maxsim::rerank_maxsim(searcher, candidates, config, final_limit).await;
         }
         RerankerKind::Dense => {}
     }

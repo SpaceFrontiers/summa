@@ -1,5 +1,8 @@
 //! Bound positional I/O by the complete intersection of a selective phrase.
 use super::*;
+use crate::directories::FileHandle;
+use crate::structures::TermInfo;
+use futures::{StreamExt, TryStreamExt, stream};
 
 pub(super) async fn load(
     reader: &SegmentReader,
@@ -7,18 +10,28 @@ pub(super) async fn load(
     terms: &[Vec<u8>],
     options: &super::super::ScorerOptions,
 ) -> crate::Result<Option<Vec<(BlockPostingList, TermPositions)>>> {
-    let mut rarest = u32::MAX;
-    if reader.has_lazy_positions() {
-        for term in terms {
-            let df = reader.text_doc_freq(field, term).await?;
-            if df == 0 || options.stop_if_expired() {
+    let mut infos: Vec<TermInfo> = Vec::new();
+    if reader.has_lazy_positions() && terms.len() <= 16 && !reader.has_text_mapping(field) {
+        infos.reserve_exact(terms.len());
+        // Materialized futures keep borrowed closures out of the Send bound.
+        let lookups: Vec<_> = terms
+            .iter()
+            .map(|term| reader.text_term_info(field, term))
+            .collect();
+        let mut lookups = stream::iter(lookups).buffered(reader.term_lookup_width());
+        while let Some(info) = lookups.next().await {
+            let Some(info) = info? else {
+                return Ok(None);
+            };
+            if options.stop_if_expired() {
                 return Ok(None);
             }
-            rarest = rarest.min(df);
+            infos.push(info);
         }
     }
-    let mut data = Vec::with_capacity(terms.len());
-    if rarest > 256 || terms.len() > 16 || reader.has_text_mapping(field) {
+    let rarest = infos.iter().map(TermInfo::doc_freq).min();
+    let Some(rarest) = rarest.filter(|&df| df <= 256) else {
+        let mut data = Vec::with_capacity(terms.len());
         for term in terms {
             let (postings, positions) = futures::join!(
                 reader.get_postings(field, term),
@@ -30,14 +43,15 @@ pub(super) async fn load(
             }
         }
         return Ok(Some(data));
-    }
-    let mut lists = Vec::with_capacity(terms.len());
-    for term in terms {
-        let Some(list) = reader.get_postings(field, term).await? else {
-            return Ok(None);
-        };
-        lists.push(list);
-    }
+    };
+    let reads: Vec<_> = infos
+        .iter()
+        .map(|info| reader.read_text_postings(field, info))
+        .collect();
+    let lists: Vec<_> = stream::iter(reads)
+        .buffered(FileHandle::MAX_BATCH_CONCURRENCY)
+        .try_collect()
+        .await?;
     // Keep original list statistics, offsets and order for the ordinary scorer.
     let lead = lists.iter().min_by_key(|l| l.doc_count()).unwrap();
     let mut docs = Vec::with_capacity(rarest as usize);
@@ -61,26 +75,38 @@ pub(super) async fn load(
             return Ok(None);
         }
     }
-    let mut spans = Vec::with_capacity(docs.len());
-    for (term, list) in terms.iter().zip(lists) {
-        spans.clear();
-        if list.has_position_cursors() {
-            let mut it = list.iterator();
-            for &doc in &docs {
-                if it.seek(doc) != doc {
-                    return Err(crate::Error::Corruption(
-                        "inconsistent phrase candidate".into(),
-                    ));
-                }
-                spans.push(it.position_range());
+    let spans = lists
+        .iter()
+        .map(|list| {
+            if !list.has_position_cursors() {
+                return Ok(Vec::new());
             }
-        }
-        let Some(positions) = reader.positions_for_candidates(field, term, &spans).await? else {
-            return Ok(None);
-        };
-        data.push((list, positions));
-    }
-    Ok(Some(data))
+            let mut it = list.iterator();
+            docs.iter()
+                .map(|&doc| {
+                    if it.seek(doc) != doc {
+                        return Err(crate::Error::Corruption(
+                            "inconsistent phrase candidate".into(),
+                        ));
+                    }
+                    Ok(it.position_range())
+                })
+                .collect()
+        })
+        .collect::<crate::Result<Vec<Vec<_>>>>()?;
+    let reads: Vec<_> = infos
+        .iter()
+        .zip(&spans)
+        .map(|(info, spans)| reader.read_term_positions(info, spans))
+        .collect();
+    let positions: Vec<_> = stream::iter(reads)
+        .buffered(FileHandle::MAX_BATCH_CONCURRENCY)
+        .try_collect()
+        .await?;
+    Ok(positions
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .map(|positions| lists.into_iter().zip(positions).collect()))
 }
 
 /// Phrase frequency cannot exceed the number of starts in the first term.
@@ -127,84 +153,95 @@ pub(in crate::query) async fn rank_impact(
         cursors: [u64; 2],
         tf: [u32; 2],
     }
-    let mut lead = Vec::with_capacity(infos[small].doc_freq() as usize);
-    let mut candidates = Vec::new();
-    let mut next = 0;
-    for index in [small, 1 - small] {
-        let info = &infos[index];
+    let extent = async |info: &TermInfo| {
         let (base, size) = info.external_info().ok_or_else(invalid)?;
-        let raw = reader.read_postings(base, size).await?;
-        let mut cursor = 0u64;
-        visit(&raw, info.doc_freq(), reader.num_docs(), |row| {
-            if index == small {
-                lead.push((row, cursor));
-            } else {
-                while next < lead.len() && lead[next].0.doc < row.doc {
-                    next += 1;
+        reader.read_postings(base, size).await
+    };
+    let (raw_lead, raw_other) =
+        futures::try_join!(extent(&infos[small]), extent(&infos[1 - small]))?;
+    let mut lead = Vec::with_capacity(infos[small].doc_freq() as usize);
+    visit(
+        &raw_lead,
+        infos[small].doc_freq(),
+        reader.num_docs(),
+        |row| {
+            lead.push(row);
+            Ok(())
+        },
+    )?;
+    drop(raw_lead);
+    let mut candidates = Vec::new();
+    // Position cursors of both lists at their current rows.
+    let (mut next, mut lead_cursor, mut cursor) = (0, 0u64, 0u64);
+    visit(
+        &raw_other,
+        infos[1 - small].doc_freq(),
+        reader.num_docs(),
+        |row| {
+            while let Some(skipped) = lead.get(next).filter(|other| other.doc < row.doc) {
+                lead_cursor += u64::from(skipped.tf);
+                next += 1;
+            }
+            if let Some(other) = lead.get(next)
+                && other.doc == row.doc
+            {
+                if other.len != row.len {
+                    return Err(invalid());
                 }
-                if let Some(&(other, start)) = lead.get(next)
-                    && other.doc == row.doc
-                {
-                    if other.len != row.len {
-                        return Err(invalid());
-                    }
-                    let mut tf = [row.tf; 2];
-                    let mut cursors = [cursor; 2];
-                    tf[small] = other.tf;
-                    cursors[small] = start;
-                    let max = score(tf[0], row.len);
-                    // Cover roundoff at the asymptote of the f32 BM25 curve.
-                    let bound = if tf[0] == 1 {
-                        max
-                    } else {
-                        max * (1. + 16. * f32::EPSILON)
-                    };
-                    candidates.push(Candidate {
-                        doc: row.doc,
-                        len: row.len,
-                        bound,
-                        cursors,
-                        tf,
-                    });
-                }
+                let mut tf = [row.tf; 2];
+                let mut cursors = [cursor; 2];
+                tf[small] = other.tf;
+                cursors[small] = lead_cursor;
+                let max = score(tf[0], row.len);
+                // Cover roundoff at the asymptote of the f32 BM25 curve.
+                let bound = if tf[0] == 1 {
+                    max
+                } else {
+                    max * (1. + 16. * f32::EPSILON)
+                };
+                candidates.push(Candidate {
+                    doc: row.doc,
+                    len: row.len,
+                    bound,
+                    cursors,
+                    tf,
+                });
             }
             cursor += u64::from(row.tf);
             Ok(())
-        })?;
-    }
-    drop(lead);
+        },
+    )?;
+    drop((lead, raw_other));
     candidates.sort_unstable_by(|a, b| b.bound.total_cmp(&a.bound).then(a.doc.cmp(&b.doc)));
     let mut heap = ScoreCollector::new(k);
+    // Complete streams serve every later batch. Partial ones serve only their own.
     let mut full = [None, None];
     let (mut left, mut right) = (Vec::new(), Vec::new());
     let mut start = 0;
-    while start < candidates.len() && candidates[start].bound >= heap.threshold() {
-        let end = match start {
-            0 => 32,
-            32 => 128,
-            _ => candidates.len(),
-        }
-        .min(candidates.len());
-        let batch = &mut candidates[start..end];
+    while let Some(batch) = next_batch(&candidates[start..], start, |c| c.bound >= heap.threshold())
+    {
+        let batch = &mut candidates[start..start + batch];
+        start += batch.len();
         batch.sort_unstable_by_key(|c| c.doc);
-        let mut streams = Vec::with_capacity(2);
-        for (i, saved) in full.iter_mut().enumerate() {
-            if let Some(stream) = saved.take() {
-                streams.push(stream);
-                continue;
+        let batch = &*batch;
+        let [first, second] = &mut full;
+        let load = async |i: usize, saved: &mut Option<_>| {
+            if let Some(cursor) = saved.take() {
+                return Ok((false, cursor));
             }
-            let spans: Vec<_> = batch
-                .iter()
-                .take(128)
-                .map(|c| (c.cursors[i], c.tf[i]))
-                .collect();
-            let spans = if batch.len() > 128 { &[][..] } else { &spans };
-            let pos = reader
-                .positions_for_candidates(field, &q.terms[i], spans)
+            let spans: Vec<_> = if batch.len() > MAX_SELECTED {
+                Vec::new()
+            } else {
+                batch.iter().map(|c| (c.cursors[i], c.tf[i])).collect()
+            };
+            let positions = reader
+                .read_term_positions(&infos[i], &spans)
                 .await?
                 .ok_or_else(invalid)?;
-            streams.push((pos.is_selected(), pos.into_cursor()));
-        }
+            Ok::<_, crate::Error>((positions.is_selected(), positions.into_cursor()))
+        };
+        let (a, b) = futures::try_join!(load(0, first), load(1, second))?;
+        let mut streams = [a, b];
         for c in batch {
             if c.bound < heap.threshold() {
                 continue;
@@ -219,12 +256,45 @@ pub(in crate::query) async fn rank_impact(
                 heap.insert(c.doc, score(left.len() as u32, c.len));
             }
         }
-        for (saved, stream) in full.iter_mut().zip(streams) {
-            if !stream.0 {
-                *saved = Some(stream);
+        for (saved, (partial, cursor)) in full.iter_mut().zip(streams) {
+            if !partial {
+                *saved = Some(cursor);
             }
         }
-        start = end;
     }
     Ok(Some(heap.into_scored_docs()))
+}
+
+/// Candidates addressed individually. A larger batch reads whole streams.
+const MAX_SELECTED: usize = 128;
+
+/// Length of the next batch of candidates in descending bound order, or None
+/// once no bound can compete. The rest never reach the read plan, where they
+/// could turn a few selected blocks into a complete position stream.
+fn next_batch<T>(rest: &[T], done: usize, competitive: impl Fn(&T) -> bool) -> Option<usize> {
+    let limit = match done {
+        0 => 32,
+        32 => 96,
+        _ => rest.len(),
+    };
+    let count = rest[..limit.min(rest.len())].partition_point(competitive);
+    (count > 0).then_some(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batches_grow_and_exclude_candidates_below_the_floor() {
+        let bounds: Vec<f32> = (0..1000).map(|i| 1000. - i as f32).collect();
+        let next = |done: usize, floor: f32| next_batch(&bounds[done..], done, |&b| b >= floor);
+        assert_eq!(next(0, 0.), Some(32));
+        assert_eq!(next(32, 0.), Some(96));
+        assert_eq!(next(128, 0.), Some(872));
+        // Equality stays eligible for document-ID ties.
+        assert_eq!(next(128, 870.), Some(3));
+        assert_eq!(next(32, 990.), None);
+        assert_eq!(next(1000, 0.), None);
+    }
 }

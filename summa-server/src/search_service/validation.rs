@@ -343,6 +343,15 @@ fn validate_query_shape<'a>(
                     shape.max_dense_query_dims,
                 )?;
             }
+            query::Query::MaxSim(maxsim) => {
+                budget.add_field_name(&maxsim.field, "MaxSimQuery.field")?;
+                budget.add_vector(
+                    "MaxSimQuery.vectors",
+                    maxsim.vectors.len(),
+                    std::mem::size_of::<f32>(),
+                    shape.max_dense_query_dims,
+                )?;
+            }
             query::Query::Match(match_query) => {
                 budget.add_field_name(&match_query.field, "MatchQuery.field")?;
                 budget.add_text(match_query.text.len())?;
@@ -400,6 +409,11 @@ fn validate_query_shape<'a>(
                     stack.push((filter, depth + 1));
                 }
                 for weighted in &fusion.queries {
+                    if weighted.score_depth != 0 && !weighted.score_only {
+                        return Err(Status::invalid_argument(
+                            "score_depth applies only to score_only branches",
+                        ));
+                    }
                     if weighted.name.len() > 128 {
                         return Err(Status::invalid_argument(
                             "fusion branch name exceeds 128 bytes",

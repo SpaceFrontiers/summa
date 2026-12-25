@@ -264,6 +264,7 @@ pub(super) fn scoring_plan(
             Ok(CandidateFeature {
                 name: branch.name.clone(),
                 scope,
+                depth: (branch.score_depth != 0).then_some(branch.score_depth as usize),
                 query: query
                     .candidate_query()
                     .map_err(crate::error::summa_error_to_status)?,

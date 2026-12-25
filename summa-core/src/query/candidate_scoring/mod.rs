@@ -24,6 +24,8 @@ pub(crate) enum ScoreComponent {
     Sparse(Vec<(u32, f32)>),
     Dense(Vec<f32>),
     Binary(Vec<u8>),
+    /// Scores a whole document, so it is a branch's only component.
+    MaxSim(Vec<f32>),
 }
 
 /// Prepared from an ordinary query through its owning Query implementation.
@@ -173,6 +175,10 @@ impl CandidateQuery {
 pub struct CandidateFeature {
     pub name: String,
     pub scope: ScoreScope,
+    /// Score only documents among the first `depth` of some retrieved list,
+    /// each in its own order; the others miss this feature. `None` scores
+    /// every candidate.
+    pub depth: Option<usize>,
     pub query: CandidateQuery,
 }
 

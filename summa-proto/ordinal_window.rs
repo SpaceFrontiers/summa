@@ -41,14 +41,12 @@ pub fn validate_ordinal_window(
 /// best-scoring distinct ordinals (ties: lower ordinal first), each widened by
 /// `radius` on both sides.
 pub fn window_ordinals(scores: &[OrdinalScore], top: u32, radius: u32) -> Vec<u32> {
-    let mut best = std::collections::HashMap::<u32, f32>::new();
-    for row in scores {
-        best.entry(row.ordinal)
-            .and_modify(|score| *score = score.max(row.score))
-            .or_insert(row.score);
-    }
-    let mut ranked: Vec<(u32, f32)> = best.into_iter().collect();
-    ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let by_score = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1);
+    let mut ranked: Vec<(u32, f32)> = scores.iter().map(|row| (row.ordinal, row.score)).collect();
+    // The best score of an ordinal comes first and survives.
+    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| by_score(a, b)));
+    ranked.dedup_by_key(|row| row.0);
+    ranked.sort_unstable_by(|a, b| by_score(a, b).then(a.0.cmp(&b.0)));
     let mut kept: Vec<u32> = ranked
         .into_iter()
         .take(top as usize)

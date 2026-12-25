@@ -1,5 +1,6 @@
 //! Boolean query with MUST, SHOULD, and MUST_NOT clauses
 
+use futures::{StreamExt, TryStreamExt};
 use std::sync::Arc;
 
 use crate::segment::SegmentReader;
@@ -370,8 +371,14 @@ macro_rules! boolean_plan {
             $(
                 if required_count >= 2 && reader.has_lazy_postings() {
                     let mut metadata = Vec::with_capacity(required_count);
-                    for info in &required {
-                        let Some(term) = reader.text_term_info(field, &info.term).$aw? else {
+                    let lookups: Vec<_> = required
+                        .iter()
+                        .map(|info| reader.text_term_info(field, &info.term))
+                        .collect();
+                    let mut lookups = futures::stream::iter(lookups)
+                        .buffered(reader.term_lookup_width());
+                    while let Some(term) = lookups.try_next().$aw? {
+                        let Some(term) = term else {
                             return Ok(Box::new(EmptyScorer) as Box<dyn Scorer + '_>);
                         };
                         metadata.push(term);
