@@ -9,9 +9,7 @@ use std::io::Write;
 use rustc_hash::FxHashMap;
 
 use crate::Result;
-#[cfg(feature = "native")]
-use crate::dsl::VectorIndexType;
-use crate::dsl::{DenseVectorQuantization, Field, FieldType, Schema};
+use crate::dsl::{DenseVectorQuantization, Field, FieldType, Schema, VectorIndexType};
 use crate::segment::format::{DenseVectorTocEntry, write_dense_toc_and_footer};
 use crate::segment::vector_data::FlatVectorData;
 
