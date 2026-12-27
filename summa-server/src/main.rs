@@ -243,7 +243,7 @@ struct Args {
     #[arg(long, default_value = "0")]
     optimizer_compaction_max_segment_mb: u64,
 
-    /// Optional directory for local, ordered <index>.json compaction plans.
+    /// Optional directory for local, ordered `<index>.json` compaction plans.
     #[arg(long)]
     optimizer_compaction_plan_dir: Option<PathBuf>,
 
