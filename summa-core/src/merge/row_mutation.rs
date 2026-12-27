@@ -280,6 +280,48 @@ impl<D: DirectoryWriter + 'static> SegmentManager<D> {
         Ok(candidates)
     }
 
+    /// Limit automatic compaction to immutable source files totaling at most
+    /// `max_bytes`, smallest first. Zero preserves metadata-only ratio ordering.
+    /// The independently versioned deletion mask is outside the source budget.
+    pub async fn compaction_candidates_with_limit(
+        &self,
+        threshold: f64,
+        max_bytes: u64,
+    ) -> Result<Vec<(String, u32, u32)>> {
+        let candidates = self.compaction_candidates(threshold).await?;
+        if max_bytes == 0 || candidates.is_empty() {
+            return Ok(candidates);
+        }
+
+        // No metadata lock during I/O. A replacement always gets a new ID,
+        // and admission revalidates that the measured ID is still current.
+        let mut sized = Vec::new();
+        'candidate: for candidate in candidates {
+            let id = SegmentId::from_hex(&candidate.0)
+                .ok_or_else(|| Error::Corruption("invalid compaction source ID".into()))?;
+            let files = SegmentFiles::new(id.0);
+            let mut bytes = 0u64;
+            for path in files.lifecycle_paths() {
+                match self.directory.file_size(&path).await {
+                    Ok(len) if len <= max_bytes - bytes => bytes += len,
+                    Ok(_) => continue 'candidate,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        // Optional components depend on the schema. A missing
+                        // required file can also mean a concurrent retirement.
+                        if files.mandatory_paths().contains(&path.as_path()) {
+                            continue 'candidate;
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            sized.push((bytes, candidate));
+        }
+        // Stable sort keeps the existing ratio priority for equal sizes.
+        sized.sort_by_key(|(bytes, _)| *bytes);
+        Ok(sized.into_iter().map(|(_, candidate)| candidate).collect())
+    }
+
     /// Nonblocking maintenance admission, using the same ownership, pool,
     /// capacity and bounded retry state as existing optimizer work.
     pub async fn compact_segment_if_eligible(
