@@ -1288,6 +1288,36 @@ async fn capped_compaction_uses_total_segment_bytes_and_prioritizes_small_source
     let manager = writer.segment_manager();
     let uncapped = manager.compaction_candidates(0.25).await.unwrap();
     assert_eq!(uncapped.iter().map(|c| c.1).collect::<Vec<_>>(), [100, 4]);
+    // Explicit groups override ratio order and never fall through to a later
+    // group while the first is blocked by disk space.
+    let groups = vec![
+        std::collections::HashSet::from([uncapped[0].0.clone()]),
+        std::collections::HashSet::from([uncapped[1].0.clone()]),
+    ];
+    assert!(
+        manager
+            .compaction_group_candidates(&groups, 0)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        manager
+            .compaction_group_candidates(&groups, 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        manager
+            .compaction_group_candidates(&groups, u64::MAX)
+            .await
+            .unwrap()
+            .unwrap(),
+        uncapped[..1]
+    );
     let prefix = format!("seg_{}.", uncapped[1].0);
     let bytes: u64 = dir
         .list_files_sync(std::path::Path::new(""))
@@ -1322,4 +1352,22 @@ async fn capped_compaction_uses_total_segment_bytes_and_prioritizes_small_source
             .unwrap(),
         uncapped
     );
+    for group in &groups {
+        assert!(
+            manager
+                .compact_segment(group.iter().next().unwrap(), 16 * 1024 * 1024)
+                .await
+                .unwrap()
+        );
+        let next = manager
+            .compaction_group_candidates(&groups, u64::MAX)
+            .await
+            .unwrap();
+        if group == &groups[0] {
+            assert_eq!(next.unwrap(), uncapped[1..]);
+        } else {
+            assert!(next.is_none());
+        }
+    }
+    assert_eq!(index.num_docs().await.unwrap(), 53);
 }

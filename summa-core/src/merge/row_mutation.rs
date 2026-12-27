@@ -293,6 +293,48 @@ impl<D: DirectoryWriter + 'static> SegmentManager<D> {
             return Ok(candidates);
         }
 
+        self.limit_compaction_sources(candidates, max_bytes).await
+    }
+
+    /// Select the first operator group that still owns dirty sources. None
+    /// means the plan is exhausted. An empty batch means wait, even when a
+    /// later group would fit. Unlike automatic selection, zero bytes admits
+    /// no work. A nonzero deletion count always exceeds f64::EPSILON for u32.
+    pub async fn compaction_group_candidates(
+        &self,
+        groups: &[HashSet<String>],
+        max_bytes: u64,
+    ) -> Result<Option<Vec<(String, u32, u32)>>> {
+        let group = {
+            let state = self.state.lock().await;
+            groups.iter().find(|group| {
+                group.iter().any(|id| {
+                    state
+                        .metadata
+                        .segment_metas
+                        .get(id)
+                        .is_some_and(|m| m.num_deleted_docs() > 0)
+                })
+            })
+        };
+        let Some(group) = group else {
+            return Ok(None);
+        };
+        let mut candidates = self.compaction_candidates(f64::EPSILON).await?;
+        candidates.retain(|(id, _, _)| group.contains(id));
+        self.limit_compaction_sources(candidates, max_bytes)
+            .await
+            .map(Some)
+    }
+
+    async fn limit_compaction_sources(
+        &self,
+        candidates: Vec<(String, u32, u32)>,
+        max_bytes: u64,
+    ) -> Result<Vec<(String, u32, u32)>> {
+        if max_bytes == 0 {
+            return Ok(Vec::new());
+        }
         // No metadata lock during I/O. A replacement always gets a new ID,
         // and admission revalidates that the measured ID is still current.
         let mut sized = Vec::new();

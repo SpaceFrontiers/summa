@@ -243,6 +243,10 @@ struct Args {
     #[arg(long, default_value = "0")]
     optimizer_compaction_max_segment_mb: u64,
 
+    /// Optional directory for local, ordered <index>.json compaction plans.
+    #[arg(long)]
+    optimizer_compaction_plan_dir: Option<PathBuf>,
+
     /// Minimum wait after an automatic compaction completes, across all indexes.
     #[arg(long, default_value = "60")]
     optimizer_compaction_cooldown_secs: u64,
@@ -895,6 +899,7 @@ async fn async_main(args: Args, worker_threads: usize) -> Result<()> {
             max_unconverged_passes: args.optimizer_max_unconverged_passes,
             compaction_deleted_ratio: args.optimizer_compaction_deleted_ratio,
             compaction_max_segment_bytes,
+            compaction_plan_dir: args.optimizer_compaction_plan_dir,
             compaction_cooldown: Duration::from_secs(args.optimizer_compaction_cooldown_secs),
             compaction_memory_budget: compaction_memory_budget_bytes,
         },

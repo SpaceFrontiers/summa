@@ -16,6 +16,8 @@ use tokio::task::JoinSet;
 
 use crate::registry::IndexRegistry;
 
+mod plan;
+
 /// Background optimizer configuration.
 #[derive(Debug, Clone)]
 pub struct OptimizerConfig {
@@ -48,6 +50,8 @@ pub struct OptimizerConfig {
     pub compaction_deleted_ratio: f64,
     /// Inclusive source byte cap. Zero retains uncapped ratio ordering.
     pub compaction_max_segment_bytes: u64,
+    /// Directory of per-index plans, disabled by default.
+    pub compaction_plan_dir: Option<std::path::PathBuf>,
     /// Minimum time between completed automatic compactions across all indexes.
     pub compaction_cooldown: Duration,
     /// Per-compaction scratch cap, independent of the BP cap.
@@ -268,13 +272,36 @@ async fn scan_and_optimize(
             Err(e) => debug!("[optimizer] orphan sweep failed for '{}': {}", name, e),
         }
 
-        let compactions = segment_manager
-            .compaction_candidates_with_limit(
+        let requested = match plan::read(
+            config.compaction_plan_dir.as_deref(),
+            &registry.data_dir,
+            &name,
+        )
+        .await
+        {
+            Ok(Some((groups, available))) => segment_manager
+                .compaction_group_candidates(&groups, available)
+                .await
+                .map_err(crate::error::summa_error_to_status)?,
+            Ok(None) => None,
+            Err(error) => {
+                warn!("[optimizer] skipping compaction for '{name}': {error:#}");
+                Some(Vec::new())
+            }
+        };
+        let (compactions, compaction_threshold) = match requested {
+            Some(candidates) => (candidates, f64::EPSILON),
+            None => (
+                segment_manager
+                    .compaction_candidates_with_limit(
+                        config.compaction_deleted_ratio,
+                        config.compaction_max_segment_bytes,
+                    )
+                    .await
+                    .map_err(crate::error::summa_error_to_status)?,
                 config.compaction_deleted_ratio,
-                config.compaction_max_segment_bytes,
-            )
-            .await
-            .map_err(crate::error::summa_error_to_status)?;
+            ),
+        };
         let compacting_ids: std::collections::HashSet<_> =
             compactions.iter().map(|(id, _, _)| id.clone()).collect();
         let mut candidates: Vec<(String, u32, bool, bool)> = compactions
@@ -408,7 +435,6 @@ async fn scan_and_optimize(
             };
 
             let max_bp_passes = config.max_unconverged_passes;
-            let compaction_threshold = config.compaction_deleted_ratio;
             let compaction_memory_budget = config.compaction_memory_budget;
             tasks.spawn(async move {
                 let _permit = permit;
@@ -520,6 +546,7 @@ mod tests {
             max_unconverged_passes: 3,
             compaction_deleted_ratio: 0.5,
             compaction_max_segment_bytes: 1,
+            compaction_plan_dir: None,
             compaction_cooldown: Duration::from_secs(60),
             compaction_memory_budget: 16 * 1024 * 1024,
         };
@@ -578,6 +605,19 @@ mod tests {
             tasks.is_empty(),
             "completion cooldown must survive replacement IDs"
         );
+        // Load a one-time plan without a restart. The remaining source is
+        // below the configured threshold and exceeds the automatic size cap.
+        config.compaction_max_segment_bytes = 1;
+        config.compaction_deleted_ratio = 0.9;
+        config.compaction_plan_dir = Some(root.path().to_owned());
+        for name in ["a", "b"] {
+            let writer = registry.get_writer(name).await.unwrap();
+            let manager = Arc::clone(writer.read().await.segment_manager());
+            if let Some((id, _, _)) = manager.compaction_candidates(0.5).await.unwrap().first() {
+                let plan = serde_json::json!({"reserve_mb":1,"groups":[[id]]});
+                std::fs::write(root.path().join(format!("{name}.json")), plan.to_string()).unwrap();
+            }
+        }
         config.compaction_cooldown = Duration::ZERO;
         scan_and_optimize(
             &registry,
@@ -664,6 +704,7 @@ mod tests {
             max_unconverged_passes: 3,
             compaction_deleted_ratio: 0.0,
             compaction_max_segment_bytes: 0,
+            compaction_plan_dir: None,
             compaction_cooldown: Duration::from_secs(60),
             compaction_memory_budget: 16 * 1024 * 1024,
         };
@@ -744,6 +785,7 @@ mod tests {
             max_unconverged_passes: 3,
             compaction_deleted_ratio: 0.0,
             compaction_max_segment_bytes: 0,
+            compaction_plan_dir: None,
             compaction_cooldown: Duration::from_secs(60),
             compaction_memory_budget: 16 * 1024 * 1024,
         };
@@ -872,6 +914,7 @@ mod tests {
             max_unconverged_passes: 3,
             compaction_deleted_ratio: 0.0,
             compaction_max_segment_bytes: 0,
+            compaction_plan_dir: None,
             compaction_cooldown: Duration::from_secs(60),
             compaction_memory_budget: 16 * 1024 * 1024,
         };
@@ -942,6 +985,7 @@ mod tests {
                 max_unconverged_passes: 1,
                 compaction_deleted_ratio: 0.3,
                 compaction_max_segment_bytes: 0,
+                compaction_plan_dir: None,
                 compaction_cooldown: Duration::from_secs(60),
                 compaction_memory_budget: 256 * 1024 * 1024,
             },

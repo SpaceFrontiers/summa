@@ -366,3 +366,26 @@ kinds; sparse tests compare weight bits across all four quantizations.
 References: [search contract](search-system-contract.md),
 [segment lifecycle](segment-lifecycle.md),
 [Tantivy architecture](https://github.com/quickwit-oss/tantivy/blob/main/ARCHITECTURE.md).
+
+## Operator-requested groups
+
+For an online one-time pass, enable `--optimizer-compaction-plan-dir DIR`.
+An operator can atomically rename a local plan to `DIR/<index>.json` on each
+writer. The optimizer reads it on the next scan. The plan names immutable
+source IDs in ordered groups. Only the first group still containing deleted
+rows runs, smallest first. Replaced IDs leave the plan automatically. New
+segments stay outside it, even when later commits delete more rows. Empty
+or completed plans fall back to the usual automatic policy. Remove the file
+to stop requesting new work. In-flight transactions finish normally.
+
+```json
+{"reserve_mb":32768,"groups":[["0123456789abcdef0123456789abcdef"],["0123456789abcdef0123456789abcdee"]]}
+```
+
+The plan replaces the automatic ratio and size selection for listed sources.
+A source must have at least one deleted row and fit the available bytes on
+the index filesystem after subtracting the specified positive reserve in MiB.
+This admission check cannot reserve space against concurrent writers. Allow
+headroom for temporary files, other workloads and retained readers. Existing
+maintenance ownership, scratch limits, retries and cooldown still apply.
+Plans are limited to 64 KiB. Malformed plans fail closed for compaction.
