@@ -163,6 +163,9 @@ the immutable source files per automatic compaction in MiB, smallest first
 within each index. Zero (default) keeps the original ratio ordering without
 a size cap. This setting leaves ordinary merges and manual operations unchanged.
 Allow space for output and retained readers on each shard.
+For one-time work on an explicit set of existing segments, enable
+`--optimizer-compaction-plan-dir` and follow the
+[operator group procedure](../docs/row-deletion.md#operator-requested-groups).
 The optimizer uses the existing task slots, maintenance capacity,
 whole-pass gate and CPU pool. Only one automatic compaction can run globally;
 `--optimizer-compaction-cooldown-secs` (default 60) starts at completion.
