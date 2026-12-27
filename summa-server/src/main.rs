@@ -238,6 +238,11 @@ struct Args {
     #[arg(long, default_value = "0.30")]
     optimizer_compaction_deleted_ratio: f64,
 
+    /// Maximum automatic compaction source size in MiB. A nonzero cap
+    /// selects the smallest eligible segments first (0 = unlimited).
+    #[arg(long, default_value = "0")]
+    optimizer_compaction_max_segment_mb: u64,
+
     /// Minimum wait after an automatic compaction completes, across all indexes.
     #[arg(long, default_value = "60")]
     optimizer_compaction_cooldown_secs: u64,
@@ -724,6 +729,10 @@ async fn async_main(args: Args, worker_threads: usize) -> Result<()> {
             "--optimizer-compaction-deleted-ratio must be finite and in 0..=1 (0 disables)"
         );
     }
+    let compaction_max_segment_bytes = args
+        .optimizer_compaction_max_segment_mb
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| anyhow::anyhow!("--optimizer-compaction-max-segment-mb is too large"))?;
     let compaction_memory_budget_bytes = args
         .compaction_memory_budget_mb
         .checked_mul(1024 * 1024)
@@ -885,6 +894,7 @@ async fn async_main(args: Args, worker_threads: usize) -> Result<()> {
             unconverged_cooldown: Duration::from_secs(args.optimizer_unconverged_cooldown_secs),
             max_unconverged_passes: args.optimizer_max_unconverged_passes,
             compaction_deleted_ratio: args.optimizer_compaction_deleted_ratio,
+            compaction_max_segment_bytes,
             compaction_cooldown: Duration::from_secs(args.optimizer_compaction_cooldown_secs),
             compaction_memory_budget: compaction_memory_budget_bytes,
         },

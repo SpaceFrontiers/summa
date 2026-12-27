@@ -1253,3 +1253,73 @@ async fn deletion_reload_shares_payloads_and_preserves_old_text_and_ann_visibili
     drop(old);
     assert_eq!(new.search(&AllQuery, 100).await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn capped_compaction_uses_total_segment_bytes_and_prioritizes_small_sources() {
+    let mut schema = SchemaBuilder::default();
+    let id = schema.add_text_field("id", true, true);
+    schema.set_primary_key(id);
+    let dir = RamDirectory::new();
+    let index = Index::create(
+        dir.clone(),
+        schema.build(),
+        IndexConfig {
+            merge_policy: Box::new(crate::NoMergePolicy),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut writer = index.writer();
+    writer.init_primary_key_dedup().await.unwrap();
+    for count in [4, 100] {
+        for n in 0..count {
+            let mut doc = Document::new();
+            doc.add_text(id, format!("key{count}_{n}"));
+            writer.add_document(doc).unwrap();
+        }
+        writer.commit().await.unwrap();
+    }
+    writer.delete_primary_key("key4_0").unwrap();
+    for n in 0..50 {
+        writer.delete_primary_key(&format!("key100_{n}")).unwrap();
+    }
+    writer.commit().await.unwrap();
+    let manager = writer.segment_manager();
+    let uncapped = manager.compaction_candidates(0.25).await.unwrap();
+    assert_eq!(uncapped.iter().map(|c| c.1).collect::<Vec<_>>(), [100, 4]);
+    let prefix = format!("seg_{}.", uncapped[1].0);
+    let bytes: u64 = dir
+        .list_files_sync(std::path::Path::new(""))
+        .unwrap()
+        .iter()
+        .filter(|p| p.to_string_lossy().starts_with(&prefix))
+        .map(|p| dir.read_file_sync(p).unwrap().len() as u64)
+        .sum();
+    assert!(
+        manager
+            .compaction_candidates_with_limit(0.25, bytes - 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        manager
+            .compaction_candidates_with_limit(0.25, bytes)
+            .await
+            .unwrap(),
+        uncapped[1..]
+    );
+    let ordered = manager
+        .compaction_candidates_with_limit(0.25, u64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(ordered, [uncapped[1].clone(), uncapped[0].clone()]);
+    assert_eq!(
+        manager
+            .compaction_candidates_with_limit(0.25, 0)
+            .await
+            .unwrap(),
+        uncapped
+    );
+}

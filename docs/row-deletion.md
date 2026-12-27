@@ -218,8 +218,19 @@ a later BP pass records convergence and attempt counts through the existing rule
 
 Implemented by the server's existing periodic optimizer, including indexes without
 reorder fields. The configurable deleted-row ratio threshold defaults to 0.30;
-zero disables automatic compaction. Selection uses committed metadata counts,
-not a payload scan. Eligible segments are considered before fresh BP work, while
+zero disables automatic compaction. By default the optimizer uses committed
+metadata counts and prioritizes the highest deletion ratio.
+
+Set `--optimizer-compaction-max-segment-mb` to a positive MiB limit to process
+small segments first within each index. The optimizer checks file lengths only
+for ratio-eligible sources. It includes all immutable components owned by the
+source ID, including vector and Seismic files. The separately versioned deletion
+mask is excluded. The limit is inclusive and equal sizes retain ratio priority.
+Zero (default) skips size checks. The cap applies only to automatic compaction.
+Allow additional disk space for output, readers holding old generations and
+normal indexing, merges and reorder passes.
+
+Eligible segments are considered before fresh BP work, while
 the existing cooldown-eligible deepening slot retains its priority. A segment
 selected for compaction is excluded from BP candidates in that scan.
 

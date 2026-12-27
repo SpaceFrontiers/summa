@@ -46,6 +46,8 @@ pub struct OptimizerConfig {
     pub max_unconverged_passes: u32,
     /// Deleted / physical row threshold; zero disables automatic compaction.
     pub compaction_deleted_ratio: f64,
+    /// Inclusive source byte cap. Zero retains uncapped ratio ordering.
+    pub compaction_max_segment_bytes: u64,
     /// Minimum time between completed automatic compactions across all indexes.
     pub compaction_cooldown: Duration,
     /// Per-compaction scratch cap, independent of the BP cap.
@@ -117,12 +119,13 @@ pub fn spawn_optimizer(
     }
 
     info!(
-        "Starting background optimizer: {} shared CPU threads, {} concurrent pass(es), {:.0}s scan interval, {}-pass unconverged follow-up threshold; compaction deleted ratio={} (0 disables), cooldown={}s, scratch={} MiB",
+        "Starting background optimizer: {} shared CPU threads, {} concurrent pass(es), {:.0}s scan interval, {}-pass unconverged follow-up threshold; compaction deleted ratio={} (0 disables), max source={} MiB (0 unlimited), cooldown={}s, scratch={} MiB",
         config.threads,
         config.concurrent_passes,
         config.scan_interval.as_secs_f64(),
         config.max_unconverged_passes,
         config.compaction_deleted_ratio,
+        config.compaction_max_segment_bytes / (1024 * 1024),
         config.compaction_cooldown.as_secs_f64(),
         config.compaction_memory_budget / (1024 * 1024),
     );
@@ -266,7 +269,10 @@ async fn scan_and_optimize(
         }
 
         let compactions = segment_manager
-            .compaction_candidates(config.compaction_deleted_ratio)
+            .compaction_candidates_with_limit(
+                config.compaction_deleted_ratio,
+                config.compaction_max_segment_bytes,
+            )
             .await
             .map_err(crate::error::summa_error_to_status)?;
         let compacting_ids: std::collections::HashSet<_> =
@@ -513,6 +519,7 @@ mod tests {
             unconverged_cooldown: Duration::from_secs(60),
             max_unconverged_passes: 3,
             compaction_deleted_ratio: 0.5,
+            compaction_max_segment_bytes: 1,
             compaction_cooldown: Duration::from_secs(60),
             compaction_memory_budget: 16 * 1024 * 1024,
         };
@@ -521,6 +528,22 @@ mod tests {
         let compaction = Arc::new(CooldownGate::default());
         let mut next = 0;
         let mut tasks = JoinSet::new();
+        scan_and_optimize(
+            &registry,
+            &slots,
+            &config,
+            &deepening,
+            &compaction,
+            &mut next,
+            &mut tasks,
+        )
+        .await
+        .unwrap();
+        assert!(
+            tasks.is_empty(),
+            "oversized segments must not consume a slot"
+        );
+        config.compaction_max_segment_bytes = 0;
         scan_and_optimize(
             &registry,
             &slots,
@@ -640,6 +663,7 @@ mod tests {
             unconverged_cooldown: Duration::from_secs(60),
             max_unconverged_passes: 3,
             compaction_deleted_ratio: 0.0,
+            compaction_max_segment_bytes: 0,
             compaction_cooldown: Duration::from_secs(60),
             compaction_memory_budget: 16 * 1024 * 1024,
         };
@@ -719,6 +743,7 @@ mod tests {
             unconverged_cooldown: Duration::ZERO,
             max_unconverged_passes: 3,
             compaction_deleted_ratio: 0.0,
+            compaction_max_segment_bytes: 0,
             compaction_cooldown: Duration::from_secs(60),
             compaction_memory_budget: 16 * 1024 * 1024,
         };
@@ -846,6 +871,7 @@ mod tests {
             unconverged_cooldown: Duration::from_secs(60),
             max_unconverged_passes: 3,
             compaction_deleted_ratio: 0.0,
+            compaction_max_segment_bytes: 0,
             compaction_cooldown: Duration::from_secs(60),
             compaction_memory_budget: 16 * 1024 * 1024,
         };
@@ -915,6 +941,7 @@ mod tests {
                 unconverged_cooldown: Duration::from_secs(60),
                 max_unconverged_passes: 1,
                 compaction_deleted_ratio: 0.3,
+                compaction_max_segment_bytes: 0,
                 compaction_cooldown: Duration::from_secs(60),
                 compaction_memory_budget: 256 * 1024 * 1024,
             },
