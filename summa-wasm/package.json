@@ -10,7 +10,7 @@
     "vitest": "^4.1.12"
   },
   "overrides": {
-    "vite": "^8.3.6",
+    "vite": "^8.4.6",
     "postcss": "^8.5.32",
     "picomatch": "^4.0.5"
   }
